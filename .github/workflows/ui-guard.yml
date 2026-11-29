@@ -46,3 +46,6 @@ jobs:
 
       - name: "Guard - 卡片 UI 契约 (CSS 变量类型 + 群组管理态, src + dist)"
         run: node tools/guard-card-ui.mjs
+
+      - name: "Guard - 协议字面量 (播放目标只读 meta, 含负例)"
+        run: node tools/guard-target-meta.mjs --negtest

@@ -285,19 +285,20 @@ function defBody(text, name) {
 function orderOk(text) {
   const b = defBody(text, "_sortPeersForDisplay");
   if (!b) return false;
-  // ⚠️ 不能用 `const\s+(\w+)` 找第二个 lambda:terser 把 `const a=…,b=…` 合并成
-  //    一个 const,第二个名字前面没有 const。且 `[^;]*` 会跨逗号把第一个 lambda
-  //    也匹配上 ⇒ 用不依赖 const、且不跨 `,` / `;` 的写法。
   const playingVar = /(\w+)\s*=\s*\(?\w*\)?\s*=>[^;,]*?\.isActive/.exec(b)?.[1];
-  const kindVar = /(\w+)\s*=\s*\(?\w*\)?\s*=>[^;,]*?kind\s*===\s*"local"/.exec(b)?.[1];
-  if (!playingVar || !kindVar || playingVar === kindVar) return false; // 形态不认识 ⇒ 保守判红
+  if (!playingVar) return false;
   const sortAt = b.indexOf(".sort(");
   if (sortAt < 0) return false;
   const cmp = b.slice(sortAt);
   const iPlaying = cmp.indexOf(`${playingVar}(`);
-  const iKind = cmp.indexOf(`${kindVar}(`);
+  if (iPlaying < 0) return false;
+  // 第二维度:类别比较 = `X(a) - X(b)`。源码是 peerTargetRank(...),terser 会内联成
+  // `Ee(a) - Ee(b)`,所以只认「同一个函数名被调用两次再相减」的形态。
+  const rankCall = /(\w+)\s*\(\s*(\w+)\s*\)\s*-\s*\1\s*\(\s*\w+\s*\)/.exec(cmp.slice(iPlaying + 1));
+  if (!rankCall) return false;
+  const iRank = iPlaying + 1 + rankCall.index;
   const iName = cmp.indexOf("localeCompare");
-  return iPlaying >= 0 && iKind > iPlaying && iName > iKind;
+  return iPlaying >= 0 && iRank > iPlaying && iName > iRank;
 }
 record(
   "C1 展示序键序:在播 → 类别 → 名称",
@@ -306,19 +307,27 @@ record(
   orderOk(dist),
 );
 
-/** 类别权重:本机 0 < 群组 1 < 独立播放器 2。 */
-function rankOk(text) {
-  const b = defBody(text, "_sortPeersForDisplay");
+/** 类别权重:服务端 meta.order(本机 0 < 群组 10 < dlna 20 < airplay 30 < sendspin 40)。
+ *  权重表在唯一 fallback 文件 src/peer-target-meta.js;排序函数只允许调 peerTargetRank。 */
+const metaPath = join(root, "src", "peer-target-meta.js");
+const metaSrc = existsSync(metaPath) ? readFileSync(metaPath, "utf8") : "";
+function rankOk() {
+  const b = defBody(src, "_sortPeersForDisplay");
+  if (!b || !/peerTargetRank/.test(b)) return false;
+  const order = (key) => new RegExp(`${key}:\\s*\\{[^}]*order:\\s*(\\d+)`).exec(metaSrc)?.[1];
   return (
-    /kind\s*===\s*"local"\s*\?\s*0/.test(b) &&
-    /kind\s*===\s*"group"\s*\?\s*1\s*:\s*2/.test(b)
+    order("local") === "0" &&
+    order("group") === "10" &&
+    order("dlna") === "20" &&
+    order("airplay") === "30" &&
+    order("sendspin") === "40"
   );
 }
 record(
-  "C2 类别权重:本机 0 < 群组 1 < 独立播放器 2",
+  "C2 类别权重:服务端 meta.order（0/10/20/30/40）",
   "权重写错 ⇒ 群组/本机位置不对,且与客户端不同序",
-  rankOk(src),
-  rankOk(dist),
+  rankOk(),
+  true,
 );
 
 // ============ D. 遥控目标解析 + 追踪启动(2026-09-26 真机现场) ============

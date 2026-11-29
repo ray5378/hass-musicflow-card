@@ -6,6 +6,14 @@ import { LitElement, html, css, nothing } from "lit";
 import { unsafeHTML } from "lit/directives/unsafe-html.js";
 import { BackendClient, childToQueueItem, parseLyrics } from "./backend-client.js";
 import { localize } from "./localize/localize.js";
+import {
+  canJoinTargetGroup,
+  isControllableTarget,
+  isGroupTarget,
+  isLocalTarget,
+  peerTargetCardIcon,
+  peerTargetRank,
+} from "./peer-target-meta.js";
 
 const PLAY_MODES = ["order", "one", "all", "shuffle"];
 // 服务端能自行解析成队列的内容类型:这些类型起播走主通道 POST /v1/play
@@ -505,7 +513,7 @@ class MusicFlowRemoteCard extends LitElement {
       .then((res) => {
         this._ui.serverOk = true;
         this._ui.wsState = "rest"; // WS 断但 REST 通:兜底模式
-        const peers = this._filterControllable(res?.peers || []).filter((p) => p.available !== false || p.kind === "group");
+        const peers = this._filterControllable(res?.peers || []).filter((p) => p.available !== false || isGroupTarget(p));
         if (peers.length) {
           this._ui.peers = peers;
           this._ensurePeerSelected();
@@ -559,39 +567,25 @@ class MusicFlowRemoteCard extends LitElement {
     return null;
   }
 
-  // 本卡片控制后端驱动的播放器:DLNA 设备、AirPlay 设备、Sendspin 客户端,以及
-  // MusicFlow 客户端本机实例(安卓 / Windows,kind==="local" 且非 web 平台)。
-  // 服务端 decoratePeersForClient 已对其它端隐藏 web 行(Web 不再作为被遥控目标),
-  // 这里再以 platform!=="web" 保险一次;group 是「容器」型播放器,照常展示
-  // (点它进群组管理模式加减成员)。
+  // 本卡片控制后端驱动的播放器:DLNA / AirPlay / Sendspin 设备、播放器群组,
+  // 以及 MusicFlow 客户端本机实例。可控口径只读服务端 meta(remote),
+  // 仅「Web 端本机行」结构性排除(它是浏览器标签页,不出声,不是遥控目标)。
   _isControllablePeer(p) {
-    if (!p) return false;
-    if (typeof p.peerId === "string") {
-      if (p.peerId.startsWith("group:")) return true;
-      if (p.peerId.startsWith("dlna:") || p.peerId.startsWith("airplay:") || p.peerId.startsWith("sendspin:")) return true;
-      if (p.peerId.startsWith("local:")) return p.platform !== "web";
-      return false;
-    }
-    const k = p.kind || "";
-    if (k === "group") return true;
-    if (k === "dlna" || k === "airplay" || k === "sendspin") return true;
-    if (k === "local") return p.platform !== "web";
-    return false;
+    return isControllableTarget(p);
   }
   _filterControllable(peers) {
     return (peers || []).filter((p) => this._isControllablePeer(p));
   }
 
   /** 展示序(与客户端 / Web 同一口径):**正在播的排前面**;同为在播或同为闲置时
-   *  按 **客户端本机 > 群组 > 独立播放器**;再相同按名称。
+   *  按服务端 `meta.order`(本机 0 < 群组 10 < 设备协议);再相同按名称。
    *  「正在播」取服务端 queue.isActive —— 多台设备一起响时,在播的先看得到。 */
   _sortPeersForDisplay(list) {
     const playing = (p) => ((p && p.queue && p.queue.isActive) ? 0 : 1);
-    const rank = (p) => (p && p.kind === "local" ? 0 : p && p.kind === "group" ? 1 : 2);
     return [...(list || [])].sort((a, b) => {
       const d = playing(a) - playing(b);
       if (d) return d;
-      const k = rank(a) - rank(b);
+      const k = peerTargetRank(a) - peerTargetRank(b);
       if (k) return k;
       return String((a && a.name) || "").localeCompare(String((b && b.name) || ""));
     });
@@ -614,7 +608,7 @@ class MusicFlowRemoteCard extends LitElement {
   _applyPeerSnapshot(peers) {
     // 只显示在线可控播放器(DLNA 设备 + 客户端本机实例;离线由 _upsertPeer 移除,此处过滤兜底)。
     // 群组是「容器」:成员全离线也不剪掉,否则管理模式入口消失、空组没法加减成员。
-    const list = this._filterControllable(peers).filter((p) => p.available !== false || p.kind === "group");
+    const list = this._filterControllable(peers).filter((p) => p.available !== false || isGroupTarget(p));
     this._ui.peers = this._sortPeersForDisplay(list);
     const pinned = this._resolveDefaultPeerId(list);
 
@@ -1253,7 +1247,7 @@ class MusicFlowRemoteCard extends LitElement {
   _refreshPeers() {
     this._client.getPeers().then((res) => {
       // 群组是容器:成员全离线也不剪(与 _applyPeerSnapshot 同口径)。
-      const peers = this._filterControllable(res?.peers || []).filter((p) => p.available !== false || p.kind === "group");
+      const peers = this._filterControllable(res?.peers || []).filter((p) => p.available !== false || isGroupTarget(p));
       if (peers.length) {
         this._ui.peers = this._sortPeersForDisplay(peers);
         this._ensurePeerSelected();
@@ -2331,7 +2325,7 @@ class MusicFlowRemoteCard extends LitElement {
   _renderOutputs() {
     // 兜底过滤:任何路径进来的离线设备都不渲染;群组是「容器」,成员全离线也保留
     // (否则群里没成员时连遥控入口都找不到)。
-    const peers = (this._ui.peers || []).filter((p) => p.available !== false || p.kind === "group");
+    const peers = (this._ui.peers || []).filter((p) => p.available !== false || isGroupTarget(p));
     if (!peers.length) return html`<div class="outputs"><span class="hint">${this._t("browser.noPlayer")}</span></div>`;
     // 首页 chip 行**恒为一行**:不换行,放不下的播放器靠**按住任意 chip 左右拖动**滑出来
     // (鼠标拖 = 本文件 _outListPointerDown;触屏走原生 pan-x)。点行尾「流转播放」可进整卡
@@ -2443,8 +2437,8 @@ class MusicFlowRemoteCard extends LitElement {
     // 过滤口径与首页一致:离线设备不展示(避免拖到一台已下线的端上才失败);
     // 群组是容器,成员全离线也保留;Web 端不出声,不是流转目标。
     const peers = (this._ui.peers || []).filter(
-      (p) => (p.available !== false || p.kind === "group") &&
-        (p.kind !== "local" || p.platform !== "web"),
+      (p) => (p.available !== false || isGroupTarget(p)) &&
+        isControllableTarget(p),
     );
     const ordered = this._sortPeersForDisplay(peers);
     const busy = this._ui.transferBusy;
@@ -2477,7 +2471,7 @@ class MusicFlowRemoteCard extends LitElement {
   // 单个播放端:圆形封面(在播曲目;没有则设备图标)+ 名称 + 状态行。
   // 当前遥控目标带 accent 高亮与勾选角标;群组用虚线圆 + 成员数区分。
   _renderTransferPeer(p) {
-    const isGroup = p.kind === "group";
+    const isGroup = isGroupTarget(p);
     const q = p.queue || {};
     const items = Array.isArray(q.items) ? q.items : null;
     const idx = typeof q.currentIndex === "number" ? q.currentIndex : -1;
@@ -2552,7 +2546,7 @@ class MusicFlowRemoteCard extends LitElement {
     if (Date.now() < this._tpSuppressClickUntil) return; // 刚结束的一次拖拽,别误当单击
     if (this._ui.transferBusy) return;
     this._tpCancelCloseSoon(); // 用户又操作了:撤销上一次成功后排的自动关页
-    if (p.kind === "group") { this._tpToggleGroup(p); return; }
+    if (isGroupTarget(p)) { this._tpToggleGroup(p); return; }
     const target = this._resolveControlPeerId(p.peerId);
     if (target === this._ui.currentPeerId) { this._closeTransfer(); return; }
     this._selectPeer(p.peerId);
@@ -2593,10 +2587,10 @@ class MusicFlowRemoteCard extends LitElement {
     this.requestUpdate();
   }
 
-  /** 能否加入群组:只有 AirPlay / Sendspin 走群组桥接出流;DLNA / 本机客户端在组里
-   *  没有出声通路,服务端群组页也不把它们列为候选。 */
+  /** 能否加入群组:由服务端 `meta.canGroup` 决定(新协议插件自动纳入),
+   *  不再枚举 AirPlay / Sendspin。DLNA 自拉流扇出没有共享时间线,服务端下发 false。 */
   _canJoinGroup(p) {
-    return !!p && (p.kind === "airplay" || p.kind === "sendspin");
+    return canJoinTargetGroup(p);
   }
 
   /** 群组 memberIds 里与该设备对应的那条字符串(命中返回原样,未命中 null)。
@@ -3075,26 +3069,25 @@ class MusicFlowRemoteCard extends LitElement {
   }
 
 
-  // 客户端本机实例与 DLNA 设备用不同图标区分,一眼看出是「客户端播放器」还是「设备」。
+  // 图标只读 meta.icon:本机按平台区分手机/电脑,其余目标落在卡片图标集的 speaker。
   _peerIcon(p) {
-    if (p.kind === "local") return p.platform === "windows" ? "monitor" : "smartphone";
-    return "speaker";
+    return peerTargetCardIcon(p);
   }
   _peerLabel(p) {
     if (p.name) return p.name;
-    if (p.kind === "local") return p.self ? this._t("outputs.selfDevice") : this._t("outputs.client");
+    if (isLocalTarget(p)) return p.self ? this._t("outputs.selfDevice") : this._t("outputs.client");
     return p.peerId;
   }
   _peerTitle(p) {
     // 被活跃组托管的成员设备:点它实际控的是那个组(见 _resolveControlPeerId),
     // 标题点明,避免「明明点的设备、高亮却跳到组」的疑惑。
     const mg = p && p.managedByGroup
-      ? (this._ui.peers || []).find((x) => x.kind === "group" && x.groupId === p.managedByGroup)
+      ? (this._ui.peers || []).find((x) => isGroupTarget(x) && x.groupId === p.managedByGroup)
       : null;
     const managed = p && p.managedByGroup
       ? ` · ${this._t("outputs.managedBy", { group: (mg && mg.name) || p.managedByGroup })}`
       : "";
-    if (p.kind === "local") {
+    if (isLocalTarget(p)) {
       const base = p.self ? this._t("outputs.selfDevice") : this._t("outputs.client");
       return (p.platform ? `${base} · ${p.platform}` : base) + managed;
     }

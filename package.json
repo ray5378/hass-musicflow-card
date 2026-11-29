@@ -9,6 +9,7 @@
     "dev": "rollup -c --watch",
     "lint": "eslint src/",
     "guard:client-link": "node tools/guard-client-link.mjs",
+    "guard:target-meta": "node tools/guard-target-meta.mjs --negtest",
     "test": "vitest run",
     "test:cov": "vitest run --coverage"
   },
