@@ -1,0 +1,20 @@
+agent-pr-review (compact)
+verdict=pass
+scope=C2 HA 卡片播放目标改读服务端 meta:可控/排序/组队/图标/标签全部读 meta;新增唯一 fallback 文件与协议字面量守卫(含负例);dist 同步
+anchors=
+  src/peer-target-meta.js (新增:resolvePeerTargetMeta + 唯一 fallback 表 + isControllable/isGroup/rank/canJoin/icon)
+  src/musicflow-remote-card.js (_isControllablePeer/_sortPeersForDisplay/_canJoinGroup/_peerIcon/_peerLabel/_peerTitle 及流转页过滤改读 helper)
+  tools/guard-target-meta.mjs (新增:扫描 src 禁止协议字面量,白名单唯一 fallback 文件;--negtest)
+  tools/guard-card-ui.mjs (C1 键序改判 X(a)-X(b);C2 改判 peerTargetRank + fallback order 0/10/20/30/40)
+  .github/workflows/ui-guard.yml / package.json (接入 guard:target-meta)
+  dist/hass-musicflow-card.js (npm run build 产物同步)
+evidence=
+  npm run guard:target-meta => 负例 PASS(白名单放行) / 真实仓库 PASS
+  node tools/guard-card-ui.mjs => 16/16 PASS
+  npx vitest run => 347 passed (4 files)
+  npm run build => created dist/hass-musicflow-card.js
+risk=
+  未知 kind 且无 meta 仍按「不可控」处理(既有行为);新协议带 meta 自动出现
+  排序类别权重改读 meta.order(与 Web/客户端同口径),在播仍优先
+rollback=
+  单提交回滚 git revert <sha>;回滚后恢复 kind 枚举,服务端 meta 为加法字段不受影响

@@ -1,0 +1,10 @@
+release v2.8.27 receipt
+time: 2026-11-29 13:16:46 +0800
+base-head: f2473cc
+staged:
+ dist/hass-musicflow-card.js  |  2 +-
+ docs/releases/v2.8.27.md     | 17 +++++++++++++++++
+ package-lock.json            |  4 ++--
+ package.json                 |  2 +-
+ src/musicflow-remote-card.js |  2 +-
+ 5 files changed, 22 insertions(+), 5 deletions(-)
