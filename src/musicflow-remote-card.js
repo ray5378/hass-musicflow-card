@@ -370,6 +370,9 @@ class MusicFlowRemoteCard extends LitElement {
     this._seekAckAtMs = 0; // seek REST 响应返回时刻(ms)。服务端 seek 同步语义:响应=锚点已落位,
     // 故「在此之前发起」的状态拉取数据可能早于 seek → 丢弃(MA 因果判定,无固定窗口)
     this._volumeIssuedAt = 0; // 最近一次下发**音量类**命令(volume / mute)的时刻(ms)
+    // 最近一次下发**静音**命令的时刻(ms):静音要等设备 ACK 才在 /status 翻转,
+    // 窗口内出现「与本地目标相反」的回读一律不采纳(详见 _applyStatus 注释)。
+    this._muteIssuedAt = 0;
     this._transportIssuedAt = 0; // 最近一次下发**传输类**命令(play / pause)的时刻(ms)
     this._coverObserver = null; // 视口懒加载封面的 IntersectionObserver
     this._coverObserverRoot = null; // 该 observer 绑定的滚动容器(媒体库每次重开是新节点)
@@ -940,11 +943,14 @@ class MusicFlowRemoteCard extends LitElement {
   // 结果跳回 50(上报回来的还是上一拍的 50)。
   //
   // 判据与 seek 同款:采样时刻(reportedAt)早于命令下发时刻,且仍在 8s 保护窗口内。
-  // 无 reportedAt 的设备型 peer(走实时查询)→ 恒 false,设备链路行为完全不变。
+  // 设备型 peer(DLNA/AirPlay/Sendspin/群组)不做周期上报,没有 `reportedAt`,
+  // 但 `updatedAt` 就是服务端处理这次 /status 的时刻 = 采样时刻 ⇒ 可以当基准。
+  // 不退到 updatedAt 的话,设备型 peer 的影子窗口**恒失效**:点完静音/音量后,
+  // 8s 内每一轮轮询都会把乐观态顶回旧值 —— 表现为「开关自己弹回去、不回显」。
   _isStaleSample(status, commandAt) {
     if (!commandAt) return false;
     if (Date.now() - commandAt > 8000) return false;
-    const at = status && status.reportedAt;
+    const at = status && (status.reportedAt ?? status.updatedAt);
     return typeof at === "number" && at < commandAt;
   }
 
@@ -1060,7 +1066,18 @@ class MusicFlowRemoteCard extends LitElement {
     // 可能还是上一拍的 50,会把手上的 30 顶掉 —— 这正是 volumeStale 要挡的情形。
     if (typeof status.volume === "number" && !this._ui.volDragging && !volumeStale) this._ui.volume = Math.max(0, Math.min(100, status.volume)) / 100;
     // 静音态同样来自周期上报,刚切过就别被旧值顶回去。
-    if (typeof status.muted === "boolean" && !volumeStale) this._ui.muted = status.muted;
+    // 追加一层「回读确认窗口」:静音是与音量**独立**的设备级开关(静音期间 volume 仍是
+    // 23),服务端组静音按在线成员派生(MA syncgroup 自身 muted 恒 null),命令要等成员
+    // 设备 ACK 才在 /status 翻转(实测 esp32 成员 >600ms,MA 回读确认最长 ~1.25s)。
+    // 而 MA 的 updatedAt 是服务端处理时刻(恒约等于 now),采样时刻判据对它失效 ——
+    // 所以窗口内只要回读与本地目标**相反**就不采纳,否则刚点下的开关会被顶回去。
+    const muteEchoPending = typeof status.muted === "boolean" &&
+      status.muted !== this._ui.muted &&
+      this._muteIssuedAt > 0 && Date.now() - this._muteIssuedAt < 3000;
+    if (typeof status.muted === "boolean" && !volumeStale && !muteEchoPending) this._ui.muted = status.muted;
+    // 回读已与本地目标一致 → 确认完成,撤掉窗口(之后的外部改动照常采纳);
+    // 命令真的失败时窗口自然过期,旧值会在 3s 后落回来(失败外显,不假装成功)。
+    if (typeof status.muted === "boolean" && status.muted === this._ui.muted) this._muteIssuedAt = 0;
     // 客户端本机实例(local)经 /status 只回传 media:{ songId },标题/封面/时长都在队列
     // 快照的 items 里(见服务端 GET /peers/:id/status)。这里用当前队列项补全成完整 media,
     // 否则 now-playing 永远显示「未知」且无封面,收藏/歌词也定位不到具体歌曲。
@@ -1500,6 +1517,7 @@ class MusicFlowRemoteCard extends LitElement {
     const next = !this._ui.muted;
     this._ui.muted = next;
     this._volumeIssuedAt = Date.now(); // 静音态同样来自周期上报
+    this._muteIssuedAt = Date.now(); // 回读确认窗口起点(见 _applyStatus)
     this._client.setMute(pid, next).catch((e) => err("setMute failed", e));
     this.requestUpdate();
   }

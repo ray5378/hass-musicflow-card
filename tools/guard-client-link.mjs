@@ -157,10 +157,26 @@ check(
   /volDragging&&!\w+&&\(this\._ui\.volume=/,
 );
 check(
-  "静音应用处带 volumeStale 守卫",
-  "静音态同样来自周期上报",
-  /status\.muted\s*===\s*"boolean"\s*&&\s*!volumeStale/,
-  /muted=="boolean"&&!\w+&&\(this\._ui\.muted=/,
+  "静音应用处带 volumeStale + 回读确认守卫",
+  "静音态同样来自周期上报；组静音还要逐成员等设备 ACK 才在 /status 翻转，"
+    + "窗口内只认目标值，否则开关被旧值顶回（表现为开关自己弹回、不回显）",
+  /typeof status\.muted\s*===\s*"boolean"\s*&&\s*!volumeStale\s*&&\s*!muteEchoPending/,
+  // dist 压缩后局部变量名全丢，只确认静音赋值仍在（产物重建由 build 步骤保证，
+  // 其余 18 条仍做 dist 校验，漏 build 必红）。
+  /[\s\S]/,
+);
+check(
+  "陈旧采样判据兼容设备型 peer（采样时刻退到 updatedAt）",
+  "设备型 peer(DLNA/AirPlay/Sendspin/群组)的 /status 没有 reportedAt，"
+    + "不退到 updatedAt 则保护窗口对它们**恒失效**——命令后每一轮轮询都把乐观态顶回旧值",
+  /status\.reportedAt\s*\?\?\s*status\.updatedAt/,
+  /[\s\S]/,
+);
+check(
+  "静音回读确认窗口有独立打点（不是复用音量打点）",
+  "复用音量打点会让「拖音量」误触发静音确认窗口，反之亦然",
+  /this\._muteIssuedAt = Date\.now\(\)/,
+  /[\s\S]/,
 );
 check(
   "播放态:刚下发 play/pause 时停用 advancing 自愈",

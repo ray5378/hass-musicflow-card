@@ -922,6 +922,87 @@ describe("播放控制", () => {
     c2._toggleMute();
   });
 
+  // ---- 静音回显（2026-12-10）------------------------------------------------
+  // 三条独立根因，各留一条断言锁住：
+  //  ① 设备型 peer 无 reportedAt，影子窗口要靠 updatedAt 当采样时刻；
+  //  ② 组静音是「按在线成员派生」，命令要等设备 ACK 才在 /status 翻转，且 MA 的
+  //     updatedAt 是服务端处理时刻（恒 now）⇒ 采样时刻判据失效，需要回读确认窗口；
+  //  ③ 静音与音量正交（静音期间 volume 仍非 0），所以不能「按音量为 0」回推静音态。
+
+  it("_isStaleSample：设备型 peer 退到 updatedAt 当采样时刻", () => {
+    const c = mkCard();
+    // 8s 保护窗口按真实 now 计算，时间戳必须用相对值（绝对小数字会被当成过期）。
+    const now = Date.now();
+    // 无 reportedAt、updatedAt 早于命令 → 该采样不含本次命令结果。
+    expect(c._isStaleSample({ updatedAt: now - 1000 }, now)).toBe(true);
+    // updatedAt 追上命令 → 正常采纳。
+    expect(c._isStaleSample({ updatedAt: now + 600 }, now)).toBe(false);
+    // reportedAt 优先于 updatedAt（local 的 updatedAt 是队列行写入时刻，可能差几十秒）。
+    expect(c._isStaleSample({ reportedAt: now + 600, updatedAt: now - 30_000 }, now)).toBe(false);
+    // 命令已超出 8s 窗口 → 放行（超时后恢复采纳服务端值）。
+    expect(c._isStaleSample({ updatedAt: now - 1000 }, now - 9000)).toBe(false);
+    // 无任何时间戳 → 无从判定，放行。
+    expect(c._isStaleSample({}, now)).toBe(false);
+  });
+
+  it("_applyStatus：设备型 peer 的陈旧回读不顶掉音量/静音乐观态", () => {
+    const c = mkCard();
+    c._ui.currentPeerId = "group:g1";
+    c._volumeIssuedAt = Date.now();
+    c._ui.volume = 0.3;
+    c._ui.muted = false;
+    c._applyStatus({
+      state: "PLAYING", volume: 90, muted: true,
+      updatedAt: Date.now() - 1000,
+    });
+    expect(c._ui.volume).toBeCloseTo(0.3);
+    expect(c._ui.muted).toBe(false);
+  });
+
+  it("_applyStatus：静音命令后 3s 内相反回读不采纳（MA updatedAt 恒 now）", () => {
+    const c = mkCard();
+    c._ui.currentPeerId = "group:g1";
+    c._toggleMute();
+    expect(c._ui.muted).toBe(true);
+    expect(c._muteIssuedAt).toBeGreaterThan(0);
+    // MA 组状态每轮都是 updatedAt≈now，volumeStale 挡不住 → 靠确认窗口挡。
+    c._applyStatus({ state: "PLAYING", volume: 23, muted: false, updatedAt: Date.now() });
+    expect(c._ui.muted).toBe(true);
+    expect(c._ui.volume).toBeCloseTo(0.23);
+    // 回读与目标一致 → 采纳并撤窗口。
+    c._applyStatus({ state: "PLAYING", volume: 23, muted: true, updatedAt: Date.now() });
+    expect(c._ui.muted).toBe(true);
+    expect(c._muteIssuedAt).toBe(0);
+  });
+
+  it("_applyStatus：窗口过期后旧值落回（命令失败要外显，不假装成功）", () => {
+    const c = mkCard();
+    c._ui.currentPeerId = "group:g1";
+    c._ui.muted = true;
+    c._muteIssuedAt = Date.now() - 4000; // 窗口已过期
+    c._applyStatus({ state: "PLAYING", muted: false, updatedAt: Date.now() });
+    expect(c._ui.muted).toBe(false);
+  });
+
+  it("_applyStatus：他端改的组静音照常采纳（本端未下发命令）", () => {
+    const c = mkCard();
+    c._ui.currentPeerId = "group:g1";
+    c._ui.muted = false;
+    c._muteIssuedAt = 0;
+    c._applyStatus({ state: "PLAYING", muted: true, updatedAt: Date.now() });
+    expect(c._ui.muted).toBe(true);
+  });
+
+  it("_toggleMute：组静音下发走 /v1/peers/:id/mute（群组由后端逐成员处理）", () => {
+    const c = mkCard();
+    c._ui.currentPeerId = "group:g1";
+    c._toggleMute();
+    expect(c._client.setMute).toHaveBeenCalledWith("group:g1", true);
+    c._toggleMute();
+    expect(c._client.setMute).toHaveBeenCalledWith("group:g1", false);
+    expect(c._ui.muted).toBe(false);
+  });
+
   it("音量指针拖动全链路", () => {
     const c = mkCard();
     c._ui.currentPeerId = "dlna:d1";
