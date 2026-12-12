@@ -84,6 +84,10 @@ const TP_AUTOSCROLL_MAX_SPEED = 1100;
 // /v1/peers/:peerId/seek 入口另有兜底,但契约要求**这里就发整秒**(最外层守卫)。
 // 守卫:tools/guard-seek-contract.mjs 的「精度」规则(同时校验 src 与 dist)。
 const SEEK_GRANULARITY_SEC = 1;
+/** 进度圆点命中半径(px)：thumb 直径 14（半径 7）+ 7px 容差，触屏也好按。 */
+const SEEK_THUMB_HIT_RADIUS_PX = 14;
+/** 键盘左右方向键的 seek 步长（秒）。 */
+const SEEK_KEY_STEP_SEC = 5;
 function alignSeekSeconds(seconds) {
   if (!Number.isFinite(seconds)) return 0;
   return Math.max(0, Math.floor(seconds / SEEK_GRANULARITY_SEC) * SEEK_GRANULARITY_SEC);
@@ -369,6 +373,8 @@ class MusicFlowRemoteCard extends LitElement {
     this._seekIssuedAt = 0; // 本卡片最近一次发起 seek 的时刻(ms);用于丢弃"seek 之前采样的"陈旧 position
     this._seekAckAtMs = 0; // seek REST 响应返回时刻(ms)。服务端 seek 同步语义:响应=锚点已落位,
     // 故「在此之前发起」的状态拉取数据可能早于 seek → 丢弃(MA 因果判定,无固定窗口)
+    this._seekDrag = null; // 进度圆点拖拽会话；null = 当前没有按住圆点
+    this._seekSliderEl = null; // 正在拖拽的 .seek 容器（松手时清空）
     this._volumeIssuedAt = 0; // 最近一次下发**音量类**命令(volume / mute)的时刻(ms)
     // 最近一次下发**静音**命令的时刻(ms):静音要等设备 ACK 才在 /status 翻转,
     // 窗口内出现「与本地目标相反」的回读一律不采纳(详见 _applyStatus 注释)。
@@ -1404,7 +1410,7 @@ class MusicFlowRemoteCard extends LitElement {
     this._lastTickAt = 0;
   }
 
-  // 进度百分比:进度条的**填充**(内联 linear-gradient)与**小圆点**(range 的 thumb)
+  // 进度百分比:进度条的**填充**(.seek-fill 宽度)与**小圆点**(.seek-thumb 的 left)
   // 必须同源。两处各算一遍就会各自跑偏 —— 这正是 2026-09-23 那次事故的形态,
   // 故这里收敛成唯一来源,渲染与回写都调它。
   _progressPct() {
@@ -1413,37 +1419,24 @@ class MusicFlowRemoteCard extends LitElement {
     return (this._ui.currentTime / dur) * 100;
   }
 
-  // 进度小圆点回写(2026-09-23 事故修复)。
+  // 进度小圆点/填充回写（2026-09-23 事故的现行版本）。
   //
-  // 事故:拖/点过进度条之后,**填充条继续前进,小圆点却永远停在手指松开的位置**。
-  // 根因:模板写的是 `<input type=range value="${prog}">` —— 这是**属性**绑定,属性只
-  //   写 defaultValue。按 HTML 规范,value 内容属性**仅在脏值标志(dirty value flag)
-  //   为假时**才同步到控件的当前值,而 range 一经用户交互(拖动/点击)即置位该标志,
-  //   于是此后所有属性写入被忽略 ⇒ 小圆点冻结;填充条走的是内联 style 渐变(不受脏值
-  //   标志影响)⇒ 两者分道扬镳。真实 Chromium 实测三连:
-  //     ①全新元素 + 只改属性 60 → 60(首次渲染生效,故平时看不出问题)
-  //     ②拖过一手 + 改属性 60   → 仍停在 40(失效 = 事故现场)
-  //     ③拖过一手 + 改 property 60 → 60(改用 property 即恢复)
-  // 修法:渲染后把**同一个** _progressPct() 用 **property** 写回 input(不走属性),
-  //   让填充与圆点恒同源。注解:属性绑定留在模板里做首帧默认值,无冲突 —— 对脏元素
-  //   它是 no-op,真正的驱动是这里这次 property 回写。
-  // 拖拽中不写:手指即权威(_seek 已把 _ui.currentTime 同步成手指值),此时回写零收益,
-  //   反而可能与指针抢位(部分浏览器拖动中回写会重置拖拽基准)。
+  // 历史事故：拖/点过进度条后填充条继续前进、小圆点却停在手指松开处。根因是当时用
+  // <input type=range> 的属性绑 value —— 用户交互后脏值标志置位，属性写入被忽略。
+  // 2026-12-13 改成自定义轨道 + 圆点后，这一层不复存在；但「填充与圆点同源」仍是
+  // 硬约束：两者都只取 _progressPct()，拖动中由 _paintSeek() 直接写 style，
+  // 其余时刻由本方法在 updated() 里回写，绝不允许各算一遍。
+  // 拖拽中不写：手指即权威，回写只会与 _paintSeek 抢位。
   _syncSeekThumb() {
     const el = this.shadowRoot && this.shadowRoot.querySelector(".seek");
     if (!el) return;
-    if (this._ui.seekDragging) return; // 手指优先,见上方说明
+    if (this._ui.seekDragging) return; // 手指优先：拖动中由 _paintSeek 直接写
     const prog = this._progressPct();
-    // range 会按 step 归一化(step=0.1),字符串不等不代表位置不同 → 用数值比较,
-    // 差值小于半个 step 就不写,避免每 250ms tick 都做一次无意义的 DOM 写入。
-    const cur = Number(el.value);
-    if (Number.isFinite(cur) && Math.abs(cur - prog) <= 0.05) return;
-    el.value = String(prog);
-    // 静默退化的可观测性:差值明显(>1%,约 1.5s 画面)才记一行 —— 正常跟随时不刷屏,
-    // 真出问题时这行会指认「圆点与期望值脱节」,而不是让用户当成画面卡顿。
-    if (Math.abs(cur - prog) > 1) {
-      dbg("进度圆点回写", { 圆点: cur, 期望: prog, currentTime: this._ui.currentTime, duration: this._ui.duration });
-    }
+    const fill = el.querySelector(".seek-fill");
+    const thumb = el.querySelector(".seek-thumb");
+    if (fill) fill.style.width = prog + "%";
+    if (thumb) thumb.style.left = prog + "%";
+    el.setAttribute("aria-valuenow", String(Math.round(this._ui.currentTime || 0)));
   }
 
   // 心跳:卡片是「遥控器」,自身不会注册成 local peer,故无需对任何 peer 发心跳。
@@ -1799,53 +1792,148 @@ class MusicFlowRemoteCard extends LitElement {
     }, 120);
   }
 
-  _seek(e) {
+  // ============ Seek（只能拖圆点，松手才跳转） ============
+  //
+  // 交互契约（2026-12-13 用户定调）：
+  //   ① 点击进度条轨道不跳转（命中判定不通过就直接 return，不 preventDefault，
+  //      保留卡片自身的滑动/点击手势）；
+  //   ② 只有按在圆点（thumb）上才开始拖拽；
+  //   ③ 拖动中只更新本地预览（圆点/填充/歌词），不向服务端下发 seek；
+  //   ④ 松开指针（pointerup）才下发一次 seek；pointercancel 只复位、不下发。
+  // 这样既杜绝「点哪跳哪」，也杜绝逐像素 POST 导致的乱序/抖动。
+  _seekThumbHit(e, rect, prog) {
+    const thumbX = rect.left + (prog / 100) * rect.width;
+    return Math.abs(e.clientX - thumbX) <= SEEK_THUMB_HIT_RADIUS_PX;
+  }
+
+  _seekPointerDown(e) {
     const pid = this._ui.currentPeerId;
-    if (!pid) return;
     const dur = this._ui.duration || 0;
-    // 分母未知时不发 seek 0(否则「点哪都回开头」):等队列/状态把时长带回来再拖。
-    if (!(dur > 0)) {
-      dbg("seek 忽略:时长未知(分母为 0)", { peer: pid, pct: e.target.value });
-      return;
-    }
-    const pct = Number(e.target.value);
-    if (!isFinite(pct)) return;
-    // 越界钳位:拖到 100% 四舍五入超 duration 会让 DLNA 拒收/跳开头,留 0.5s 余量。
-    const clamped = Math.min(Math.max(0, (pct / 100) * dur), dur - 0.5 > 0 ? dur - 0.5 : dur);
-    // ★ 精度守卫(最小粒度 1 秒):见 alignSeekSeconds 的硬约束。乐观值 _ui.currentTime
-    //   必须与下发值同源 —— 否则轮询一回就比手指值小,进度条会被拽回。
-    const t = alignSeekSeconds(clamped);
-    // debug:手指落点 vs 实际下发值。三者不一致时,前两段差值是尾部 0.5s 余量在起作用,
-    // 后两段差值是 1 秒粒度在起作用 —— 用户会感觉「拖到最右却没到最后」,有意为之,
-    // 日志里要能一眼分清是哪一层。
-    dbg("拖动", { peer: pid, pct, duration: dur, 手指秒: (pct / 100) * dur, 钳位后: clamped, 下发: t });
-    this._ui.currentTime = t;
-    this._ui.seekDragging = true; // 拖拽中:tick/轮询不覆盖手指值(对标 volDragging)
-    if (this._seekTimer) clearTimeout(this._seekTimer);
-    this._seekTimer = setTimeout(() => {
-      this._seekTimer = null;
-      this._ui.seekDragging = false;
-      // 拖拽结束立刻重渲染一次,让 _syncSeekThumb 把圆点对齐到权威值(整秒对齐后可能与
-      // 手指终点差不到 1s)。不写这行也能跟上,但要等下一个 tick/轮询(最差 2s),期间
-      // 圆点停在手指处 —— 观感与本次事故一样,不留这个窗口。
-      this.requestUpdate();
-      this._seekIssuedAt = Date.now(); // 丢弃 seek 前采样的上报,避免进度条被拽回
-      // debug:实际下发的一刻(250ms 防抖收敛后)。连拖时这行的 t 若与手指终点不符,
-      // 说明防抖窗口没吃住最后一次 input。
-      dbg("下发 seek", { peer: pid, 目标秒: t, issuedAt: this._seekIssuedAt });
-      this._client.seek(pid, t)
-        .then(() => {
-          this._seekAckAtMs = Date.now(); // 因果屏障:此后发起的拉取必含 seek 结果
-          dbg("seek 返回成功", { peer: pid, 目标秒: t, 耗时ms: Date.now() - this._seekIssuedAt });
-        })
-        .catch((err2) => {
-          this._seekIssuedAt = 0; // seek 失败:服务端未落位,旧位置上报依然有效
-          this._seekAckAtMs = 0;
-          err("seek failed", { peer: pid, 目标秒: t }, err2);
-        });
-    }, 250);
+    if (!pid || !(dur > 0)) return;
+    const el = e.currentTarget;
+    const rect = el.getBoundingClientRect();
+    if (!(rect.width > 0)) return;
+    const prog = this._progressPct();
+    // 轨道点击：不跳转、不拦截默认行为（卡片手势照常）。
+    if (!this._seekThumbHit(e, rect, prog)) return;
+    e.preventDefault();
+    try {
+      if (el.setPointerCapture && e.pointerId != null) el.setPointerCapture(e.pointerId);
+    } catch { /* 无指针捕获能力时仍靠 pointerup/pointercancel */ }
+    this._seekSliderEl = el;
+    this._seekDrag = {
+      startX: e.clientX,
+      startPct: prog,
+      pct: prog,
+      width: Math.max(1, rect.width),
+      moved: false,
+    };
+    this._ui.seekDragging = true;
+    el.classList.add("dragging");
+  }
+
+  _seekPointerMove(e) {
+    const d = this._seekDrag;
+    if (!d) return;
+    const dx = e.clientX - d.startX;
+    if (Math.abs(dx) > 2) d.moved = true;
+    let pct = d.startPct + (dx / d.width) * 100;
+    pct = Math.max(0, Math.min(100, pct));
+    d.pct = pct;
+    const t = this._seekTargetFromPct(pct);
+    if (t == null) return;
+    this._ui.currentTime = t; // 手指值优先：tick/轮询在 seekDragging 期间不覆盖
+    this._paintSeek(pct, t);
     this._updateLyric();
+  }
+
+  _seekPointerUp() {
+    const d = this._seekDrag;
+    const el = this._seekSliderEl;
+    if (!d) return;
+    this._seekDrag = null;
+    this._seekSliderEl = null;
+    if (el) el.classList.remove("dragging");
+    this._ui.seekDragging = false;
+    // 只按了一下圆点、没有移动：不下发 seek（避免无意义请求）。
+    if (d.moved) {
+      const t = this._seekTargetFromPct(d.pct);
+      if (t != null) this._commitSeek(t, d.pct);
+    }
     this.requestUpdate();
+  }
+
+  _seekPointerCancel() {
+    const el = this._seekSliderEl;
+    this._seekDrag = null;
+    this._seekSliderEl = null;
+    this._ui.seekDragging = false;
+    if (el) el.classList.remove("dragging");
+    this.requestUpdate();
+  }
+
+  // 键盘可达性：方向键 ±5s，Home/End 到两端；仍然一次按键只下发一次。
+  _seekKeyDown(e) {
+    const key = e.key;
+    if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+    const pid = this._ui.currentPeerId;
+    const dur = this._ui.duration || 0;
+    if (!pid || !(dur > 0)) return;
+    e.preventDefault();
+    const cur = this._ui.currentTime || 0;
+    const next = key === "Home"
+      ? 0
+      : key === "End"
+        ? dur - 0.5
+        : cur + (key === "ArrowRight" ? SEEK_KEY_STEP_SEC : -SEEK_KEY_STEP_SEC);
+    const pct = Math.max(0, Math.min(100, (next / dur) * 100));
+    const t = this._seekTargetFromPct(pct);
+    if (t == null) return;
+    this._ui.currentTime = t;
+    this._paintSeek(pct, t);
+    this._updateLyric();
+    this._commitSeek(t, pct);
+    this.requestUpdate();
+  }
+
+  /** 百分比 → 下发秒数（钳位 + 整秒对齐）。duration 未知/非法返回 null。 */
+  _seekTargetFromPct(pct) {
+    const dur = this._ui.duration || 0;
+    if (!(dur > 0) || !isFinite(pct)) return null;
+    // 越界钳位：拖到 100% 四舍五入超 duration 会让 DLNA 拒收/跳开头，留 0.5s 余量。
+    const clamped = Math.min(Math.max(0, (pct / 100) * dur), dur - 0.5 > 0 ? dur - 0.5 : dur);
+    // 精度守卫（最小粒度 1 秒）：见 alignSeekSeconds 的硬约束。
+    return alignSeekSeconds(clamped);
+  }
+
+  /** 拖动中的本地预览：只改 fill/thumb 的 style 与 aria，不触发整卡重渲染。 */
+  _paintSeek(pct, t) {
+    const el = this._seekSliderEl || (this.shadowRoot && this.shadowRoot.querySelector(".seek"));
+    if (!el) return;
+    const fill = el.querySelector(".seek-fill");
+    const thumb = el.querySelector(".seek-thumb");
+    if (fill) fill.style.width = pct + "%";
+    if (thumb) thumb.style.left = pct + "%";
+    el.setAttribute("aria-valuenow", String(Math.round(t)));
+  }
+
+  /** 真正的 seek 下发：只在拖拽松手 / 键盘操作时调用，一次手势最多一条。 */
+  _commitSeek(t, pct) {
+    const pid = this._ui.currentPeerId;
+    const dur = this._ui.duration || 0;
+    if (!pid || !(dur > 0)) return;
+    this._seekIssuedAt = Date.now(); // 丢弃 seek 前采样的上报，避免进度条被拽回
+    dbg("下发 seek", { peer: pid, 目标秒: t, pct, issuedAt: this._seekIssuedAt });
+    this._client.seek(pid, t)
+      .then(() => {
+        this._seekAckAtMs = Date.now(); // 因果屏障：此后发起的拉取必含 seek 结果
+        dbg("seek 返回成功", { peer: pid, 目标秒: t, 耗时ms: Date.now() - this._seekIssuedAt });
+      })
+      .catch((err2) => {
+        this._seekIssuedAt = 0; // seek 失败：服务端未落位，旧位置上报依然有效
+        this._seekAckAtMs = 0;
+        err("seek failed", { peer: pid, 目标秒: t }, err2);
+      });
   }
 
   // ============ Lyrics ============
@@ -2316,11 +2404,18 @@ class MusicFlowRemoteCard extends LitElement {
 
             <div class="progress-row">
               <span class="t">${this._fmtTime(u.currentTime)}</span>
-              <!-- value= 只作首帧默认值:range 一经用户交互,属性写入即被忽略(脏值标志),
-                   实时跟随由 _syncSeekThumb() 在 updated() 里按 property 回写,勿改回属性驱动 -->
-              <input class="seek" type="range" min="0" max="100" step="0.1" value="${prog}"
-                style="background: linear-gradient(90deg, rgb(var(--acc)) ${prog}%, var(--seek-bg) ${prog}%)"
-                @input=${this._seek} />
+              <!-- 进度条（2026-12-13 用户定调）：点击轨道不跳转，只有按住圆点拖动才 seek；
+                   拖动中只做本地预览，松手（pointerup）才下发一次，避免逐像素请求抖动。
+                   填充与圆点共用 _progressPct，实时跟随由 _syncSeekThumb() 回写。 -->
+              <div class="seek" role="slider" tabindex="0" aria-valuemin="0"
+                aria-valuemax="${Math.round(u.duration || 0)}" aria-valuenow="${Math.round(u.currentTime || 0)}"
+                @pointerdown=${this._seekPointerDown} @pointermove=${this._seekPointerMove}
+                @pointerup=${this._seekPointerUp} @pointercancel=${this._seekPointerCancel}
+                @keydown=${this._seekKeyDown}>
+                <div class="seek-track"></div>
+                <div class="seek-fill" style="width:${prog}%"></div>
+                <div class="seek-thumb" style="left:${prog}%"></div>
+              </div>
               <span class="t">${this._fmtTime(u.duration)}</span>
             </div>
 
@@ -4556,16 +4651,21 @@ class MusicFlowRemoteCard extends LitElement {
       .t-art { font-size: 13px; font-weight: 400; color: var(--fg-dim); }
       .progress-row { display: flex; align-items: center; gap: 8px; }
       .progress-row .t { font-size: 11px; color: var(--fg-faint); width: 34px; text-align: center; font-variant-numeric: tabular-nums; }
-      .seek { flex: 1; height: 6px; border-radius: 3px; }
-      .seek { -webkit-appearance: none; appearance: none; outline: none; cursor: pointer; background: var(--seek-bg); }
-      .seek::-webkit-slider-thumb { -webkit-appearance: none; appearance: none;
-        width: 14px; height: 14px; border-radius: 50%; background: #fff; border: 2px solid rgb(var(--acc));
-        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); cursor: pointer; transition: transform 0.15s ease; }
-      .seek:hover::-webkit-slider-thumb { transform: scale(1.2); }
-      .seek::-moz-range-track { height: 6px; border-radius: 3px; background: var(--seek-bg); }
-      .seek::-moz-range-progress { height: 6px; border-radius: 3px; background: rgb(var(--acc)); }
-      .seek::-moz-range-thumb { width: 10px; height: 10px; border-radius: 50%;
-        background: #fff; border: 2px solid rgb(var(--acc)); }
+      /* 进度条：外层 20px 高只作圆点命中区，margin -7px 把布局高度收回 6px（不改变卡片高度）。
+         轨道本身不接手势；圆点 touch-action:none，按住它才阻止页面滚动。 */
+      .seek { position: relative; flex: 1; height: 20px; margin: -7px 0;
+        display: flex; align-items: center; touch-action: pan-y; outline: none; }
+      .seek:focus-visible { outline: 2px solid rgba(var(--acc), 0.85); outline-offset: 3px; border-radius: 6px; }
+      .seek-track { position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%);
+        height: 6px; border-radius: 3px; background: var(--seek-bg); }
+      .seek-fill { position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+        height: 6px; border-radius: 3px; background: rgb(var(--acc)); }
+      .seek-thumb { position: absolute; top: 50%; width: 14px; height: 14px; border-radius: 50%;
+        background: #fff; border: 2px solid rgb(var(--acc)); transform: translate(-50%, -50%);
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); cursor: grab; touch-action: none;
+        transition: transform 0.15s ease; }
+      .seek-thumb:hover, .seek.dragging .seek-thumb { transform: translate(-50%, -50%) scale(1.2); }
+      .seek.dragging .seek-thumb { cursor: grabbing; }
       /* 播放控件最大宽度保持原 7 × 42px + 6 × 23px 的布局；窄卡先自动收紧间距，
          可用宽度不足 294px 时再等比收缩按钮，避免只压缩宽度造成椭圆。 */
       .controls { display: flex; width: min(100%, 432px); align-self: center; justify-content: space-between;

@@ -1070,44 +1070,66 @@ describe("播放控制", () => {
     }
   });
 
-  it("_seek:时长未知忽略 / 越界钳位 / 整秒对齐 / 下发", async () => {
-    vi.useFakeTimers();
-    try {
-      const c = mkCard();
-      c._ui.currentPeerId = "dlna:d1";
-      c._seek({ target: { value: "50" } }); // duration 0 → 忽略
-      expect(c._ui.seekDragging).toBeFalsy();
-      c._ui.duration = 100;
-      c._seek({ target: { value: "150" } }); // 越界钳位到 99.5 → 整秒 99
-      expect(c._ui.currentTime).toBe(99);
-      expect(c._ui.seekDragging).toBe(true);
-      await vi.advanceTimersByTimeAsync(250);
-      expect(c._client.seek).toHaveBeenCalledWith("dlna:d1", 99);
-      expect(c._ui.seekDragging).toBe(false);
-      const c2 = mkCard();
-      c2._ui.currentPeerId = "dlna:d1";
-      c2._ui.duration = 10;
-      c2._seek({ target: { value: "abc" } }); // 非有限值 → 早退
-      const c3 = mkCard();
-      c3._seek({ target: { value: "10" } }); // 无 peer
-    } finally {
-      vi.useRealTimers();
-    }
+  it("_seek:轨道点击不跳转；按住圆点拖动只在松手时下发一次", async () => {
+    const c = mkCard();
+    c._ui.currentPeerId = "dlna:d1";
+    c._ui.duration = 100;
+    c._ui.currentTime = 50;
+    await c.updateComplete;
+    const el = c.shadowRoot.querySelector(".seek");
+    el.getBoundingClientRect = () => ({ left: 0, width: 200 });
+    const prevent = vi.fn();
+    // 50% => 圆点在 x=100；点 x=20（轨道）不得进入拖拽、不得 preventDefault
+    c._seekPointerDown({ currentTarget: el, clientX: 20, pointerId: 1, preventDefault: prevent });
+    expect(c._seekDrag).toBeNull();
+    expect(c._ui.seekDragging).toBeFalsy();
+    expect(prevent).not.toHaveBeenCalled();
+    // 命中圆点：进入拖拽；拖动中只做本地预览，不向服务端下发
+    c._seekPointerDown({ currentTarget: el, clientX: 100, pointerId: 1, preventDefault: prevent });
+    expect(c._ui.seekDragging).toBe(true);
+    c._seekPointerMove({ clientX: 160 }); // +30% => 80%
+    expect(c._ui.currentTime).toBe(80);
+    expect(c._client.seek).not.toHaveBeenCalled();
+    // 松手才下发，且一次手势只发一条
+    c._seekPointerUp();
+    expect(c._client.seek).toHaveBeenCalledTimes(1);
+    expect(c._client.seek).toHaveBeenCalledWith("dlna:d1", 80);
+    expect(c._ui.seekDragging).toBe(false);
+  });
+
+  it("_seek:时长未知/无 peer 忽略；越界钳位与整秒对齐", async () => {
+    const c = mkCard();
+    c._ui.currentPeerId = "dlna:d1";
+    await c.updateComplete;
+    const el = c.shadowRoot.querySelector(".seek");
+    el.getBoundingClientRect = () => ({ left: 0, width: 200 });
+    c._seekPointerDown({ currentTarget: el, clientX: 0, pointerId: 1, preventDefault: vi.fn() });
+    expect(c._seekDrag).toBeNull(); // duration 0 → 直接忽略
+    c._ui.duration = 100;
+    expect(c._seekTargetFromPct(150)).toBe(99); // 99.5 → 整秒 99
+    expect(c._seekTargetFromPct("abc")).toBeNull();
+    const c2 = mkCard();
+    c2._seekPointerDown({ currentTarget: el, clientX: 0, pointerId: 1, preventDefault: vi.fn() });
+    expect(c2._seekDrag).toBeNull(); // 无 peer
   });
 
   it("_seek:失败清零 seek 标记", async () => {
-    vi.useFakeTimers();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       const c = mkCard({}, { seek: vi.fn(async () => { throw new Error("nope"); }) });
       c._ui.currentPeerId = "dlna:d1";
       c._ui.duration = 50;
-      c._seek({ target: { value: "20" } });
-      await vi.advanceTimersByTimeAsync(250);
+      c._ui.currentTime = 10;
+      await c.updateComplete;
+      const el = c.shadowRoot.querySelector(".seek");
+      el.getBoundingClientRect = () => ({ left: 0, width: 200 });
+      c._seekPointerDown({ currentTarget: el, clientX: 40, pointerId: 1, preventDefault: vi.fn() }); // 20%
+      c._seekPointerMove({ clientX: 80 }); // 40% => 20s
+      c._seekPointerUp();
+      await flush();
       expect(c._seekIssuedAt).toBe(0);
-      errSpy.mockRestore();
     } finally {
-      vi.useRealTimers();
+      errSpy.mockRestore();
     }
   });
 
@@ -2542,16 +2564,25 @@ describe("杂项工具", () => {
 
     await c.updateComplete;
     c._syncSeekThumb();
-    const el = c.shadowRoot.querySelector(".seek");
-    el.value = "0";
-    c._syncSeekThumb(); // 需回写
-    c._ui.seekDragging = true;
-    c._syncSeekThumb(); // 拖拽中不写
-    c._ui.seekDragging = false;
+    const seek = c.shadowRoot.querySelector(".seek");
+    const fill = seek.querySelector(".seek-fill");
+    const thumb = seek.querySelector(".seek-thumb");
+    expect(fill.style.width).toBe("50%");
+    expect(thumb.style.left).toBe("50%");
+    c._ui.currentTime = 20;
     c._syncSeekThumb();
-    const c2 = mkCard();
-    c2._syncSeekThumb(); // 无 shadowRoot .seek
-    c2.shadowRoot.querySelector(".seek");
+    expect(fill.style.width).toBe("20%");
+    expect(thumb.style.left).toBe("20%");
+    // 拖拽中由 _paintSeek 直接写，_syncSeekThumb 必须让位
+    c._ui.seekDragging = true;
+    c._ui.currentTime = 90;
+    c._syncSeekThumb();
+    expect(fill.style.width).toBe("20%");
+    expect(thumb.style.left).toBe("20%");
+    c._ui.seekDragging = false;
+    // 无 shadowRoot 时安全早退
+    const bare = { shadowRoot: null, _ui: { seekDragging: false }, _progressPct: () => 0 };
+    CardCtor.prototype._syncSeekThumb.call(bare);
   });
 
   it("_startTracking / _ensureTracking / _stopTracking / _startHeartbeat", async () => {
