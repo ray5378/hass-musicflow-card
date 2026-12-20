@@ -85,10 +85,10 @@ const en = {
   "browser.collArtist": "artist",
   "browser.collGenre": "genre",
   "browser.collList": "list",
-  "browser.keywords": "Keywords",
+  "browser.keywords": "Merged Playlists",
   "browser.keywordMeta": "{pl} playlists · {n} songs",
   "browser.randomRoam": "Random roam",
   "browser.randomRoamDesc": "Reshuffle and play today's roam playlist",
-  "browser.collKeyword": "keyword",
+  "browser.collKeyword": "merged playlist",
 };
 export { en };

@@ -4187,9 +4187,9 @@ describe("关键词漫游(HA 卡片)", () => {
     c._browserItemClick({ kind: "keywordRoam", id: "pl-kw-kw1", playlistId: "pl-kw-kw1" });
     expect(c._browserPlayCollection).toHaveBeenCalled();
     expect(c._crumbName({ type: "keyword", name: "抖音" })).toBe("抖音");
-    expect(c._crumbName({ type: "keyword" })).toBe("关键词");
-    expect(c._collLabel({ kind: "keyword" })).toBe("关键词");
-    expect(c._collLabel({ kind: "keywordRoam" })).toBe("关键词");
+    expect(c._crumbName({ type: "keyword" })).toBe("类合歌单");
+    expect(c._collLabel({ kind: "keyword" })).toBe("类合歌单");
+    expect(c._collLabel({ kind: "keywordRoam" })).toBe("类合歌单");
   });
 
   it("keyword level 取数:顶部随机漫游 + 命中歌单;搜索时无漫游项", async () => {
@@ -4246,11 +4246,11 @@ describe("关键词漫游(HA 卡片)", () => {
     const items = [];
     c._appendHomeSections(items, null, {
       channels: [{
-        source: "keyword", name: "关键词", count: 1,
+        source: "keyword", name: "类合歌单", count: 1,
         playlists: [{ id: "pl-kw-kw1", name: "抖音", coverArt: "pl-p1", songCount: 12, kind: "keyword" }],
       }],
     });
-    expect(items[0]).toMatchObject({ kind: "section", name: "关键词", count: 1 });
+    expect(items[0]).toMatchObject({ kind: "section", name: "类合歌单", count: 1 });
     expect(items[1]).toMatchObject({
       kind: "keyword", id: "kw1", keywordId: "kw1", roamPlaylistId: "pl-kw-kw1",
       name: "抖音", coverArt: "pl-p1", songCount: 12,
