@@ -715,6 +715,15 @@ export class BackendClient {
     const qs = `page=${page}&pageSize=${pageSize}` + (query ? `&query=${encodeURIComponent(query)}` : "");
     return this.rest(`/api/v1/genres?${qs}`);
   }
+  // 关键词漫游:关键词列表(插件停用时 items 为空 + disabled)与某关键词命中歌单分页。
+  // 与 /api/v1/genres 同权限;分页字段 { items, total, keyword }。
+  async getKeywords() {
+    return this.rest("/api/v1/keywords");
+  }
+  async getKeywordPlaylists(keywordId, { page = 1, pageSize = 25, query = "" } = {}) {
+    const qs = `page=${page}&pageSize=${pageSize}` + (query ? `&query=${encodeURIComponent(query)}` : "");
+    return this.rest(`/api/v1/keywords/${encodeURIComponent(keywordId)}/playlists?${qs}`);
+  }
   // 首页推荐:与 Web 首页共用同一批端点,能力驱动接收所有插件的推荐。
   // - 全量歌单(含每日推荐/本地推荐/随机补齐池)
   // - homeCount 配置(每日推荐插件,默认 8)

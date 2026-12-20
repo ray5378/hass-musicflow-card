@@ -3420,6 +3420,7 @@ class MusicFlowRemoteCard extends LitElement {
       case "artist": return lv.name || this._t("browser.artists");
       case "genres": return this._t("browser.genres");
       case "genre": return lv.name || this._t("browser.genres");
+      case "keyword": return lv.name || this._t("browser.keywords");
       case "starred": return this._t("browser.starred");
       default: return "";
     }
@@ -3582,12 +3583,49 @@ class MusicFlowRemoteCard extends LitElement {
         return { items: this._mapBrowseItems("artists", res?.items), total: res?.total };
       }
       case "genres": {
-        const res = await this._client.getGenresV2({ page, pageSize: size, query: q });
-        return { items: this._mapBrowseItems("genres", res?.items), total: res?.total };
+        // 「风格」分类 = 关键词漫游(置顶)+ 流派(服务端分页):关键词在插件停用时为空数组,
+        // 只剩流派,行为与旧版一致;搜索时关键词按显示名/别名在本地过滤。
+        const kws = (await this._levelKeywords(level)) || [];
+        const lq = q.toLowerCase();
+        const kwFiltered = lq
+          ? kws.filter((k) => `${k.name || ""} ${k.raw || ""}`.toLowerCase().includes(lq))
+          : kws;
+        const prefix = kwFiltered.map((k) => ({
+          kind: "keyword", id: String(k.keywordId || k.id), keywordId: String(k.keywordId || k.id),
+          name: k.name || k.raw || "", coverArt: k.coverArt || null,
+          songCount: Number(k.songCount || 0), playlistCount: Number(k.playlistCount || 0),
+          roamPlaylistId: k.roamPlaylistId || (k.keywordId || k.id ? `pl-kw-${k.keywordId || k.id}` : ""),
+        }));
+        return this._fetchPrefixedRange(offset, size, prefix, size, async (pg, ps) => {
+          const res = await this._client.getGenresV2({ page: pg, pageSize: ps, query: q });
+          return { items: this._mapBrowseItems("genres", res?.items), total: res?.total };
+        });
       }
       case "genre": { // 风格内 = 该风格全部歌曲(V2 支持 genre 过滤)
         const res = await this._client.getSongsV2({ page, pageSize: size, genre: level.name || "" });
         return { items: this._mapBrowseItems("songs", res?.items), total: res?.total };
+      }
+      case "keyword": {
+        // 关键词详情 = 顶部「随机漫游」入口(无搜索词时)+ 命中歌单分页(只歌单,不含歌曲)。
+        // 后端分页 pageSize 上限 100,按 100 对齐取数再由 _fetchPrefixedRange 切片。
+        const kwId = String(level.id || "").trim();
+        if (!kwId) return { items: [], total: 0 };
+        const roamId = level.roamPlaylistId || `pl-kw-${kwId}`;
+        const prefix = q ? [] : [{
+          kind: "keywordRoam", id: roamId, playlistId: roamId,
+          name: this._t("browser.randomRoam"), coverArt: level.coverArt || null,
+        }];
+        return this._fetchPrefixedRange(offset, size, prefix, 100, async (pg, ps) => {
+          const res = await this._client.getKeywordPlaylists(kwId, { page: pg, pageSize: ps, query: q });
+          return {
+            items: ((res && res.items) || []).map((pl) => ({
+              kind: "playlist", id: String(pl.id), name: pl.name || this._t("common.unnamedPlaylist"),
+              coverArt: pl.coverArt || (pl.id ? `pl-${pl.id}` : null),
+              songCount: Number(pl.songCount || 0),
+            })),
+            total: res && typeof res.total === "number" ? res.total : 0,
+          };
+        });
       }
       case "starred": {
         const res = await this._client.getStarred({ offset, size, query: q });
@@ -3624,6 +3662,63 @@ class MusicFlowRemoteCard extends LitElement {
       default:
         return { items: [], total: 0 };
     }
+  }
+
+  // 关键词列表(仅在「风格」分类取数时查一次;失败不缓存,下次重试;停用返回空数组)。
+  _levelKeywords(level) {
+    if (level._kwP) return level._kwP;
+    const p = (async () => {
+      try {
+        const res = await this._client.getKeywords();
+        const items = (res && Array.isArray(res.items)) ? res.items : [];
+        return items.map((k) => ({
+          id: String(k.id || ""), keywordId: String(k.id || ""),
+          raw: k.raw || "", name: k.name || k.raw || "",
+          playlistCount: Number(k.playlistCount || 0), songCount: Number(k.songCount || 0),
+          coverArt: k.coverArt || null,
+          roamPlaylistId: k.roamPlaylistId || (k.id ? `pl-kw-${k.id}` : ""),
+        })).filter((k) => k.id);
+      } catch (e) {
+        err("load keywords failed", e);
+        return null;
+      }
+    })();
+    level._kwP = p;
+    p.then((arr) => { if (!arr && level._kwP === p) level._kwP = null; }).catch(() => { if (level._kwP === p) level._kwP = null; });
+    return p;
+  }
+
+  // 虚拟列表 = 固定前缀项(关键词 / 随机漫游)+ 服务端分页结果;按 pageSize 对齐取页并切出
+  // [offset, offset+size) 区间,返回 { items, total }(供 _fetchBrowseRange 统一分块)。
+  async _fetchPrefixedRange(offset, size, prefix, pageSize, fetchPage) {
+    const p = prefix.length;
+    const pre = offset < p ? prefix.slice(offset, offset + size) : [];
+    const need = Math.max(0, size - pre.length);
+    const gStart = Math.max(0, offset - p);
+    const gEnd = gStart + need;
+    let total = 0;
+    let fetched = false;
+    const rest = [];
+    if (need > 0) {
+      const firstPage = Math.floor(gStart / pageSize) + 1;
+      const lastPage = Math.floor((gEnd - 1) / pageSize) + 1;
+      for (let pg = firstPage; pg <= lastPage; pg++) {
+        const res = await fetchPage(pg, pageSize);
+        fetched = true;
+        if (res && typeof res.total === "number") total = res.total;
+        const arr = (res && Array.isArray(res.items)) ? res.items : [];
+        const base = (pg - 1) * pageSize;
+        for (let i = Math.max(gStart, base); i < Math.min(gEnd, base + arr.length); i++) {
+          rest.push(arr[i - base]);
+        }
+      }
+    }
+    if (!fetched) {
+      // 整块都落在前缀内(前缀比块还大)时,仍探一次首页拿 total。
+      const res = await fetchPage(1, pageSize);
+      if (res && typeof res.total === "number") total = res.total;
+    }
+    return { items: pre.concat(rest), total: p + total };
   }
 
   // 服务端分页类型把后端 items 映射成本地浏览项
@@ -3793,17 +3888,32 @@ class MusicFlowRemoteCard extends LitElement {
     for (const ch of lcChannels) {
       const chPls = ch.playlists || [];
       if (!chPls.length) continue;
+      // 关键词分区(关键词漫游插件):分区名固定「关键词」,卡片是各关键词(当日封面 +
+      // 动态漫游歌单 pl-kw-*):点卡片进关键词歌单列表,点播放走关键词漫游(洗牌)。
+      const isKeyword = ch.source === "keyword" || chPls.some((pl) => pl && pl.kind === "keyword");
       // 分区标题优先用后端透传的 subtag(如「每日更新」),缺省回落「本地随机」;
       // 副标题用 tagline(说明性文案),缺省显示歌单数量「N 张」(与「精选」分区一致)。
       const base = (ch.name || ch.source || "").replace(/音乐$/, "");
       items.push({
         kind: "section",
-        name: `${base}·${ch.subtag || this._t("browser.localRandom")}`,
+        name: isKeyword ? this._t("browser.keywords") : `${base}·${ch.subtag || this._t("browser.localRandom")}`,
         tagline: typeof ch.tagline === "string" && ch.tagline ? ch.tagline : null,
         count: chPls.length,
         _local: true,
       });
-      chPls.forEach((pl) => this._pushHomePlaylist(items, pl.id, pl.name, pl.coverArt, pl.songCount, ""));
+      chPls.forEach((pl) => {
+        if (isKeyword || (pl && pl.kind === "keyword")) {
+          const roamId = String(pl.id || "");
+          const kwId = roamId.startsWith("pl-kw-") ? roamId.slice("pl-kw-".length) : roamId;
+          items.push({
+            kind: "keyword", id: kwId, keywordId: kwId, roamPlaylistId: roamId,
+            name: pl.name || this._t("common.unnamedPlaylist"),
+            coverArt: pl.coverArt || null, songCount: Number(pl.songCount || 0),
+          });
+        } else {
+          this._pushHomePlaylist(items, pl.id, pl.name, pl.coverArt, pl.songCount, "");
+        }
+      });
     }
   }
 
@@ -3869,6 +3979,16 @@ class MusicFlowRemoteCard extends LitElement {
       this._browserPush({ type: "artist", id: item.id, name: item.name, _remote: item._remote, _provider: item._provider, source: item.source, items: [], query: "", loading: false });
     } else if (item.kind === "genre") {
       this._browserPush({ type: "genre", id: item.id, name: item.name, items: [], query: "", loading: false });
+    } else if (item.kind === "keyword") {
+      const kwId = item.keywordId || String(item.id || "").replace(/^pl-kw-/, "");
+      const roamId = item.roamPlaylistId
+        || (String(item.id || "").startsWith("pl-kw-") ? String(item.id) : (kwId ? `pl-kw-${kwId}` : ""));
+      this._browserPush({
+        type: "keyword", id: kwId, name: item.name, roamPlaylistId: roamId,
+        coverArt: item.coverArt || null, items: [], query: "", loading: false,
+      });
+    } else if (item.kind === "keywordRoam") {
+      this._browserPlayCollection(item);
     } else if (item.kind === "song") {
       // 远程歌曲走 _browserPlaySong(先导入拿 DB songId 再播);本地歌直接追加
       this._browserPlaySong(item);
@@ -4135,6 +4255,8 @@ class MusicFlowRemoteCard extends LitElement {
       case "album": return this._t("browser.collAlbum");
       case "artist": return this._t("browser.collArtist");
       case "genre": return this._t("browser.collGenre");
+      case "keyword":
+      case "keywordRoam": return this._t("browser.collKeyword");
       default: return this._t("browser.collList");
     }
   }
@@ -4153,6 +4275,11 @@ class MusicFlowRemoteCard extends LitElement {
     // 远程搜索结果集合(专辑/歌单/艺术家):先导入再整播(未入库,DLNA 需要 DB songId)
     if (item._remote) {
       this._playRemoteCollection(item);
+      return;
+    }
+    // 关键词 / 随机漫游:整播 = 当天动态漫游歌单(服务端按 song 去重随机生成),每次点播重新洗牌。
+    if (item.kind === "keyword" || item.kind === "keywordRoam") {
+      await this._playKeywordRoam(item);
       return;
     }
     // 服务端能自行解析的内容 → 走主通道,不必在浏览器里拉全量。
@@ -4231,6 +4358,39 @@ class MusicFlowRemoteCard extends LitElement {
       .catch((e) => err("playCollection failed", e));
   }
 
+  // 关键词漫游播放:主通道 playContent(playlist, pl-kw-*) + playMode:'shuffle'
+  // (服务端按当天动态歌单解析队列,shuffle 让每次点播重新洗牌);失败回落整队推送并同步随机模式。
+  async _playKeywordRoam(item) {
+    const pid = this._ui.currentPeerId;
+    if (!pid || !item) return;
+    const roamId = item.roamPlaylistId
+      || (item.kind === "keywordRoam" ? (item.playlistId || item.id) : "")
+      || (item.id ? (/^pl-kw-/.test(String(item.id)) ? String(item.id) : `pl-kw-${item.id}`) : "");
+    if (!roamId) return;
+    // 乐观:起播指令已下发,按钮立即切到播放中(后端事件会纠正)。
+    this._ui.isPlaying = true;
+    this.requestUpdate();
+    try {
+      await this._client.playContent(pid, "playlist", roamId, { playMode: "shuffle" });
+      log("playing keyword roam via server content", roamId);
+      return;
+    } catch (e) {
+      err("keyword roam playContent failed, fallback to playQueue", e);
+    }
+    try {
+      const res = await this._client.getPlaylistSongs(roamId);
+      const songs = (res?.playlist?.entry || []).map((s) => this._toSongItem(s));
+      if (!songs.length) { log("keyword roam empty"); return; }
+      if (typeof this._client.setPlayMode === "function") {
+        await this._client.setPlayMode(pid, "shuffle").catch(() => {});
+      }
+      await this._client.playQueue(pid, songs.map((s) => childToQueueItem(s)), 0);
+      log("playing keyword roam via queue", roamId, songs.length);
+    } catch (e) {
+      err("play keyword roam failed", e);
+    }
+  }
+
   _renderBrowserItem(it, prio = false) {
     if (it.kind === "song") {
       return html`
@@ -4274,8 +4434,24 @@ class MusicFlowRemoteCard extends LitElement {
           <button class="mini" title="${this._t("browser.playCollection", { label: this._t("browser.collPlaylist") })}" @click=${(e) => { e.stopPropagation(); this._browserPlayCollection(it); }}>▶</button>
         </div>`;
     }
+    if (it.kind === "keywordRoam") {
+      return html`
+        <div class="bitem">
+          <div class="bthumb" style="cursor:pointer" title="${this._t("browser.randomRoam")}" @click=${() => this._browserPlayCollection(it)}>
+            <span class="bnocover">♪</span>
+          </div>
+          <div class="bmeta" style="cursor:pointer;flex:1;min-width:0" title="${this._t("browser.randomRoam")}" @click=${() => this._browserPlayCollection(it)}>
+            <div class="bt">${it.name}</div>
+            <div class="ba">${this._t("browser.randomRoamDesc")}</div>
+          </div>
+          <button class="mini" title="${this._t("browser.randomRoam")}" @click=${(e) => { e.stopPropagation(); this._browserPlayCollection(it); }}>▶</button>
+        </div>`;
+    }
     const sub = it.kind === "album" ? (it.artist || "")
       : it.kind === "genre" ? this._t("browser.tracks", { n: it.songCount || 0 })
+      : it.kind === "keyword" ? (it.playlistCount > 0
+        ? this._t("browser.keywordMeta", { pl: it.playlistCount, n: it.songCount || 0 })
+        : this._t("browser.tracks", { n: it.songCount || 0 }))
       : it.kind === "playlist" ? this._t("browser.tracks", { n: it.songCount || 0 })
       : "";
     // 首页推荐:今日漫游(红角标)带角标,样式与媒体库歌单行完全一致。
@@ -4309,7 +4485,7 @@ class MusicFlowRemoteCard extends LitElement {
     // 同步压入根级 stack,不会出现「开着但壳是空」的状态。
     const isRoot = !!level && level.type === "root";
     // 搜索框:与虚拟滚动共用同一取数路径(服务端 query 过滤),显示给可搜索的库类型。
-    const showSearch = !!level && ["playlists", "albums", "artists", "genres", "starred", "songs"].includes(level.type);
+    const showSearch = !!level && ["playlists", "albums", "artists", "genres", "keyword", "starred", "songs"].includes(level.type);
     // 虚拟滚动窗口:只在 [vWinStart, vWinEnd] 渲染(行数恒 ≈ 一屏 + 2*OVERSCAN)。
     const win = [];
     if (level && !isRoot && level.total > 0 && (level.vWinStart ?? -1) >= 0) {

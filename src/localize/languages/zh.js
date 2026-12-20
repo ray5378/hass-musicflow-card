@@ -85,5 +85,10 @@ const zh = {
   "browser.collArtist": "艺人",
   "browser.collGenre": "风格",
   "browser.collList": "列表",
+  "browser.keywords": "关键词",
+  "browser.keywordMeta": "{pl} 个歌单 · {n} 首",
+  "browser.randomRoam": "随机漫游",
+  "browser.randomRoamDesc": "每次重新洗牌播放当日漫游歌单",
+  "browser.collKeyword": "关键词",
 };
 export { zh };

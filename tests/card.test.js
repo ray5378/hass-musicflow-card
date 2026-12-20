@@ -67,6 +67,8 @@ function makeClient(over = {}) {
     getAlbumsV2: vi.fn(async () => ({ items: [{ id: "va1", name: "VA", artist: "A", coverArt: "vac", songCount: 4 }], total: 1 })),
     getArtistsV2: vi.fn(async () => ({ items: [{ id: "var1", name: "VAR", coverArt: "varc" }], total: 1 })),
     getGenresV2: vi.fn(async () => ({ items: [{ id: "vg1", name: "Pop", songCount: 2, albumCount: 1 }], total: 1 })),
+    getKeywords: vi.fn(async () => ({ items: [{ id: "kw1", raw: "抖音", name: "抖音", playlistCount: 2, songCount: 10, coverArt: "pl-p1", roamPlaylistId: "pl-kw-kw1" }] })),
+    getKeywordPlaylists: vi.fn(async () => ({ keyword: { id: "kw1", name: "抖音", playlistCount: 2, songCount: 10, coverArt: "pl-p1", roamPlaylistId: "pl-kw-kw1" }, items: [{ id: "p1", name: "抖音热歌", coverArt: "pl-p1", songCount: 4 }], total: 1 })),
     getPlaylistsV2: vi.fn(async () => ({ items: [{ id: "vp1", name: "VPL", songCount: 40, coverArt: "vpc" }] })),
     getHomePlaylistCount: vi.fn(async () => ({ count: 6 })),
     getHomeCards: vi.fn(async () => ({ cards: [{ playlistId: "vp1", playlistName: "今日漫游", coverArt: "vpc", songCount: 50, isCombo: true }] })),
@@ -4137,5 +4139,128 @@ describe("v2.8.23 HA 2026.11:重挂载恢复 + 群组当前曲由队列推导", 
     await flush();
     expect(c._client.getQueue).not.toHaveBeenCalled();
     expect(c._ui.song.songId).toBe("s9");
+  });
+});
+
+describe("关键词漫游(HA 卡片)", () => {
+  it("风格分类混入关键词:置顶 + 流派在后,搜索同时过滤", async () => {
+    const c = mkCard();
+    const level = lvl("genres", { srcMode: "local" });
+    const r = await c._fetchBrowseRange(level, 0, 200);
+    expect(r.items[0].kind).toBe("keyword");
+    expect(r.items[0].keywordId).toBe("kw1");
+    expect(r.items[0].roamPlaylistId).toBe("pl-kw-kw1");
+    expect(r.items[1].kind).toBe("genre");
+    expect(r.total).toBe(2);
+    expect(c._client.getKeywords).toHaveBeenCalledTimes(1);
+    // 关键词列表在 level 内复用,不重复请求
+    await c._fetchBrowseRange(level, 0, 200);
+    expect(c._client.getKeywords).toHaveBeenCalledTimes(1);
+    // 搜索:关键词按名称/别名本地过滤
+    const q1 = await c._fetchBrowseRange(lvl("genres", { srcMode: "local", query: "抖音" }), 0, 200);
+    expect(q1.items[0].kind).toBe("keyword");
+    const q2 = await c._fetchBrowseRange(lvl("genres", { srcMode: "local", query: "不存在" }), 0, 200);
+    expect(q2.items.some((i) => i.kind === "keyword")).toBe(false);
+  });
+
+  it("关键词列表失败/停用:风格分类只显示流派", async () => {
+    const c = mkCard({}, { getKeywords: vi.fn(async () => { throw new Error("x"); }) });
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const r = await c._fetchBrowseRange(lvl("genres", { srcMode: "local" }), 0, 200);
+    errSpy.mockRestore();
+    expect(r.items.every((i) => i.kind === "genre")).toBe(true);
+    expect(r.total).toBe(1);
+    const c2 = mkCard({}, { getKeywords: vi.fn(async () => ({ items: [], disabled: true })) });
+    const r2 = await c2._fetchBrowseRange(lvl("genres", { srcMode: "local" }), 0, 200);
+    expect(r2.items.every((i) => i.kind === "genre")).toBe(true);
+  });
+
+  it("点击关键词 → keyword level;随机漫游项 → 播放漫游;面包屑/集合标签", async () => {
+    const c = mkCard();
+    c._openBrowser();
+    c._browserPush = vi.fn();
+    c._browserItemClick({ kind: "keyword", id: "kw1", keywordId: "kw1", name: "抖音", roamPlaylistId: "pl-kw-kw1" });
+    expect(c._browserPush).toHaveBeenCalledWith(expect.objectContaining({
+      type: "keyword", id: "kw1", name: "抖音", roamPlaylistId: "pl-kw-kw1",
+    }));
+    c._browserPlayCollection = vi.fn();
+    c._browserItemClick({ kind: "keywordRoam", id: "pl-kw-kw1", playlistId: "pl-kw-kw1" });
+    expect(c._browserPlayCollection).toHaveBeenCalled();
+    expect(c._crumbName({ type: "keyword", name: "抖音" })).toBe("抖音");
+    expect(c._crumbName({ type: "keyword" })).toBe("关键词");
+    expect(c._collLabel({ kind: "keyword" })).toBe("关键词");
+    expect(c._collLabel({ kind: "keywordRoam" })).toBe("关键词");
+  });
+
+  it("keyword level 取数:顶部随机漫游 + 命中歌单;搜索时无漫游项", async () => {
+    const c = mkCard();
+    const level = lvl("keyword", { id: "kw1", name: "抖音", srcMode: "local", roamPlaylistId: "pl-kw-kw1" });
+    const r = await c._fetchBrowseRange(level, 0, 200);
+    expect(r.items[0].kind).toBe("keywordRoam");
+    expect(r.items[0].playlistId).toBe("pl-kw-kw1");
+    expect(r.items[1]).toMatchObject({ kind: "playlist", id: "p1", name: "抖音热歌", coverArt: "pl-p1", songCount: 4 });
+    expect(r.total).toBe(2);
+    expect(c._client.getKeywordPlaylists).toHaveBeenCalledWith("kw1", { page: 1, pageSize: 100, query: "" });
+    const rs = await c._fetchBrowseRange(lvl("keyword", { id: "kw1", srcMode: "local", query: "热" }), 0, 200);
+    expect(rs.items.every((i) => i.kind === "playlist")).toBe(true);
+    expect(rs.total).toBe(1);
+    const empty = await c._fetchBrowseRange(lvl("keyword", { id: "", srcMode: "local" }), 0, 200);
+    expect(empty).toEqual({ items: [], total: 0 });
+  });
+
+  it("关键词漫游播放:主通道 playContent(playlist, pl-kw-*, shuffle)", async () => {
+    const c = mkCard();
+    c._ui.currentPeerId = "dlna:d1";
+    await c._browserPlayCollection({ kind: "keyword", id: "kw1", keywordId: "kw1", roamPlaylistId: "pl-kw-kw1" });
+    expect(c._client.playContent).toHaveBeenCalledWith("dlna:d1", "playlist", "pl-kw-kw1", { playMode: "shuffle" });
+    // keywordRoam 项同样按漫游播放
+    const c2 = mkCard();
+    c2._ui.currentPeerId = "dlna:d1";
+    await c2._browserPlayCollection({ kind: "keywordRoam", id: "pl-kw-kw2", playlistId: "pl-kw-kw2" });
+    expect(c2._client.playContent).toHaveBeenCalledWith("dlna:d1", "playlist", "pl-kw-kw2", { playMode: "shuffle" });
+  });
+
+  it("关键词漫游播放:主通道失败回落整队 + 同步随机模式", async () => {
+    const c = mkCard({}, { playContent: vi.fn(async () => { throw new Error("old"); }) });
+    c._ui.currentPeerId = "dlna:d1";
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    await c._browserPlayCollection({ kind: "keyword", id: "kw1", roamPlaylistId: "pl-kw-kw1" });
+    await flush();
+    errSpy.mockRestore();
+    expect(c._client.setPlayMode).toHaveBeenCalledWith("dlna:d1", "shuffle");
+    expect(c._client.playQueue).toHaveBeenCalled();
+    // 空漫游歌单:不推队列
+    const c2 = mkCard({}, {
+      playContent: vi.fn(async () => { throw new Error("old"); }),
+      getPlaylistSongs: vi.fn(async () => ({ playlist: { entry: [] } })),
+    });
+    c2._ui.currentPeerId = "dlna:d1";
+    const e2 = vi.spyOn(console, "error").mockImplementation(() => {});
+    await c2._browserPlayCollection({ kind: "keywordRoam", id: "pl-kw-kw1" });
+    e2.mockRestore();
+    expect(c2._client.playQueue).not.toHaveBeenCalled();
+  });
+
+  it("首页关键词分区:分区名固定「关键词」,卡片 kind=keyword", () => {
+    const c = mkCard();
+    const items = [];
+    c._appendHomeSections(items, null, {
+      channels: [{
+        source: "keyword", name: "关键词", count: 1,
+        playlists: [{ id: "pl-kw-kw1", name: "抖音", coverArt: "pl-p1", songCount: 12, kind: "keyword" }],
+      }],
+    });
+    expect(items[0]).toMatchObject({ kind: "section", name: "关键词", count: 1 });
+    expect(items[1]).toMatchObject({
+      kind: "keyword", id: "kw1", keywordId: "kw1", roamPlaylistId: "pl-kw-kw1",
+      name: "抖音", coverArt: "pl-p1", songCount: 12,
+    });
+    // 普通本地推荐分区仍保持「base·subtag」
+    const items2 = [];
+    c._appendHomeSections(items2, null, {
+      channels: [{ name: "本地音乐", source: "local", subtag: "每日更新", playlists: [{ id: "lp1", name: "LP" }] }],
+    });
+    expect(items2[0].name).toBe("本地·每日更新");
+    expect(items2[1].kind).toBe("playlist");
   });
 });

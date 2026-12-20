@@ -1064,6 +1064,12 @@ describe("Subsonic / v1 端点 URL 拼接", () => {
     expect(path(c)).toBe("/api/v1/artists?page=1&pageSize=8&query=y");
     await c.getGenresV2({ query: "z" });
     expect(path(c)).toBe("/api/v1/genres?page=1&pageSize=8&query=z");
+    await c.getKeywords();
+    expect(path(c)).toBe("/api/v1/keywords");
+    await c.getKeywordPlaylists("kw 1", { page: 2, pageSize: 50, query: "抖" });
+    expect(path(c)).toBe(`/api/v1/keywords/kw%201/playlists?page=2&pageSize=50&query=${encodeURIComponent("抖")}`);
+    await c.getKeywordPlaylists("kw1");
+    expect(path(c)).toBe("/api/v1/keywords/kw1/playlists?page=1&pageSize=25");
     await c.getPlaylistsV2();
     expect(path(c)).toBe("/api/v1/playlists?page=1&pageSize=200");
   });
