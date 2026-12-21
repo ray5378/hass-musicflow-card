@@ -589,14 +589,45 @@ export class BackendClient {
     if (playMode) body.playMode = playMode;
     return this.rest("/api/v1/play", { method: "POST", body });
   }
-  // 跳播到指定索引并立即播放(即使随机模式也尊重 index)。见后端 queue/jump。
-  jumpToIndex(peerId, index) {
+  // 统一增量队列端点(阶段 5 / entryKey 协议):优先按 entryKey 操作,旧服务端
+  // 无 /queue/incremental 或未提供 entryKey 时回落到既有索引端点。
+  _queueIncremental(peerId, body) {
+    return this.rest(this.peerPath(peerId, "/queue/incremental"), { method: "POST", body });
+  }
+  // 跳播到指定索引并立即播放(即使随机模式也尊重 index);有 entryKey 时走增量 jump。
+  async jumpToIndex(peerId, index, entryKey = null) {
+    if (entryKey) {
+      try {
+        const res = await this._queueIncremental(peerId, { op: "jump", entryKey });
+        if (res && res.success === true) return res;
+      } catch (e) {
+        dbg("queue/incremental jump fallback", e);
+      }
+    }
     return this.rest(this.peerPath(peerId, "/queue/jump"), { method: "POST", body: { index } });
   }
-  enqueue(peerId, items) {
-    return this.rest(this.peerPath(peerId, "/queue/enqueue"), { method: "POST", body: { items } });
+  async enqueue(peerId, items, { afterEntryKey = "" } = {}) {
+    const body = { op: "add", items };
+    if (afterEntryKey) body.afterEntryKey = afterEntryKey;
+    try {
+      const res = await this._queueIncremental(peerId, body);
+      if (res && res.success === true) return res;
+    } catch (e) {
+      dbg("queue/incremental add fallback", e);
+    }
+    const legacy = { items };
+    if (afterEntryKey) legacy.afterEntryKey = afterEntryKey;
+    return this.rest(this.peerPath(peerId, "/queue/enqueue"), { method: "POST", body: legacy });
   }
-  removeAt(peerId, index) {
+  async removeAt(peerId, index, entryKey = null) {
+    if (entryKey) {
+      try {
+        const res = await this._queueIncremental(peerId, { op: "remove", entryKeys: [entryKey] });
+        if (res && res.success === true) return res;
+      } catch (e) {
+        dbg("queue/incremental remove fallback", e);
+      }
+    }
     return this.rest(this.peerPath(peerId, `/queue/${index}`), { method: "DELETE" });
   }
   clearQueue(peerId) {
@@ -608,7 +639,18 @@ export class BackendClient {
     if (size) qs.push(`size=${size}`);
     return this.rest(this.peerPath(peerId, `/queue${qs.length ? "?" + qs.join("&") : ""}`));
   }
-  reorderQueue(peerId, from, to) {
+  async reorderQueue(peerId, from, to, entryKeys = null) {
+    if (Array.isArray(entryKeys) && from >= 0 && to >= 0 && from < entryKeys.length && to < entryKeys.length) {
+      const desired = entryKeys.slice();
+      const [moved] = desired.splice(from, 1);
+      desired.splice(to, 0, moved);
+      try {
+        const res = await this._queueIncremental(peerId, { op: "reorder", entryKeys: desired });
+        if (res && res.success === true) return res;
+      } catch (e) {
+        dbg("queue/incremental reorder fallback", e);
+      }
+    }
     return this.rest(this.peerPath(peerId, "/queue/reorder"), { method: "POST", body: { from, to } });
   }
   // 流转播放:把源端队列整体交给目标端(服务端一次完成搬运与起播落位)。

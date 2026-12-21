@@ -943,6 +943,38 @@ describe("peer actions 的 URL 与 body", () => {
     expect(last(c)[0]).toBe("/api/v1/peers/p1/queue");
   });
 
+  it("entryKey 队列操作优先走 /queue/incremental,失败回落旧索引端点", async () => {
+    const c = spied();
+    c.rest.mockResolvedValue({ success: true });
+    await c.jumpToIndex("p1", 4, "q:s4#0");
+    expect(last(c)[0]).toBe("/api/v1/peers/p1/queue/incremental");
+    expect(last(c)[1].body).toEqual({ op: "jump", entryKey: "q:s4#0" });
+    await c.enqueue("p1", [{ songId: "z", entryKey: "q:z#0" }]);
+    expect(last(c)[0]).toBe("/api/v1/peers/p1/queue/incremental");
+    expect(last(c)[1].body).toEqual({ op: "add", items: [{ songId: "z", entryKey: "q:z#0" }] });
+    await c.removeAt("p1", 2, "q:s2#0");
+    expect(last(c)[0]).toBe("/api/v1/peers/p1/queue/incremental");
+    expect(last(c)[1].body).toEqual({ op: "remove", entryKeys: ["q:s2#0"] });
+    await c.reorderQueue("p1", 0, 2, ["q:a#0", "q:b#0", "q:c#0"]);
+    expect(last(c)[0]).toBe("/api/v1/peers/p1/queue/incremental");
+    expect(last(c)[1].body).toEqual({ op: "reorder", entryKeys: ["q:b#0", "q:c#0", "q:a#0"] });
+
+    // 旧服务端:增量端点抛错 → 回落旧索引端点
+    const c2 = spied();
+    c2.rest.mockRejectedValueOnce(new Error("404"));
+    await c2.jumpToIndex("p1", 4, "q:s4#0");
+    expect(last(c2)[0]).toBe("/api/v1/peers/p1/queue/jump");
+    expect(last(c2)[1].body).toEqual({ index: 4 });
+    c2.rest.mockRejectedValueOnce(new Error("404"));
+    await c2.removeAt("p1", 2, "q:s2#0");
+    expect(last(c2)[0]).toBe("/api/v1/peers/p1/queue/2");
+    expect(last(c2)[1].method).toBe("DELETE");
+    c2.rest.mockRejectedValueOnce(new Error("404"));
+    await c2.reorderQueue("p1", 1, 2, ["q:a#0", "q:b#0", "q:c#0"]);
+    expect(last(c2)[0]).toBe("/api/v1/peers/p1/queue/reorder");
+    expect(last(c2)[1].body).toEqual({ from: 1, to: 2 });
+  });
+
   it("getQueue:offset/size 省略时无 query", async () => {
     const c = spied();
     await c.getQueue("p1");

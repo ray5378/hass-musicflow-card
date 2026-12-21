@@ -1142,7 +1142,10 @@ describe("播放控制", () => {
     c._jumpTo(-1); // 越界
     c._jumpTo(5); // 越界
     c._jumpTo(1);
-    expect(c._client.jumpToIndex).toHaveBeenCalledWith("dlna:d1", 1);
+    expect(c._client.jumpToIndex).toHaveBeenCalledWith("dlna:d1", 1, null);
+    c._ui.qCache = new Map([[1, { songId: "s2", entryKey: "q:s2#0" }]]);
+    c._jumpTo(1);
+    expect(c._client.jumpToIndex).toHaveBeenCalledWith("dlna:d1", 1, "q:s2#0");
     await flush();
     const c2 = mkCard({}, { jumpToIndex: vi.fn(async () => { throw new Error("404"); }) });
     c2._ui.currentPeerId = "dlna:d1";
@@ -1161,7 +1164,10 @@ describe("播放控制", () => {
     c._ui.currentPeerId = "dlna:d1";
     c._ui.song = { songId: "s" };
     c._removeFromQueue(2);
-    expect(c._client.removeAt).toHaveBeenCalledWith("dlna:d1", 2);
+    expect(c._client.removeAt).toHaveBeenCalledWith("dlna:d1", 2, null);
+    c._ui.qCache = new Map([[2, { songId: "s3", entryKey: "q:s3#0" }]]);
+    c._removeFromQueue(2);
+    expect(c._client.removeAt).toHaveBeenCalledWith("dlna:d1", 2, "q:s3#0");
     c._clearQueue();
     expect(c._ui.song).toBe(null);
     expect(c._client.clearQueue).toHaveBeenCalled();
@@ -1176,7 +1182,16 @@ describe("播放控制", () => {
     c._ui.currentPeerId = "dlna:d1";
     await c._appendAndPlay({ id: "s2", title: "T", suffix: "mp3" });
     expect(c._client.enqueue).toHaveBeenCalled();
-    expect(c._client.jumpToIndex).toHaveBeenCalled();
+    expect(c._client.jumpToIndex).toHaveBeenCalledWith("dlna:d1", 1, null);
+
+    // 新服务端:enqueue 返回 entryKeys 或 getQueue 项带 entryKey → jump 带 entryKey
+    const c2 = mkCard({}, {
+      enqueue: vi.fn(async () => ({ success: true, entryKeys: ["q:s1#0", "q:s2#0"] })),
+      getQueue: vi.fn(async () => ({ items: [{ songId: "s1", entryKey: "q:s1#0" }, { songId: "s2", entryKey: "q:s2#0" }] })),
+    });
+    c2._ui.currentPeerId = "dlna:d1";
+    await c2._appendAndPlay({ id: "s2", title: "T", suffix: "mp3" });
+    expect(c2._client.jumpToIndex).toHaveBeenCalledWith("dlna:d1", 1, "q:s2#0");
   });
 
   it("_appendAndPlay:单曲无需跳 / 后端无 jump 回落 / 无 peer", async () => {
@@ -1215,8 +1230,34 @@ describe("播放控制", () => {
     c._ui.currentIndex = 0;
     c._ui.qCache = new Map([[0, { songId: "a" }], [1, { songId: "b" }], [2, { songId: "c" }]]);
     await c._qReorder(0, 2);
-    expect(c._client.reorderQueue).toHaveBeenCalledWith("dlna:d1", 0, 2);
+    expect(c._client.reorderQueue).toHaveBeenCalledWith("dlna:d1", 0, 2, null);
     expect(c._ui.qCache.get(2).songId).toBe("a");
+
+    // 缓存含完整 entryKey → 传全量 key 走增量 reorder
+    const ck = mkCard();
+    ck._ui.currentPeerId = "dlna:d1";
+    ck._ui.queue = { total: 3, currentIndex: 0 };
+    ck._ui.qCache = new Map([
+      [0, { songId: "a", entryKey: "q:a#0" }],
+      [1, { songId: "b", entryKey: "q:b#0" }],
+      [2, { songId: "c", entryKey: "q:c#0" }],
+    ]);
+    await ck._qReorder(0, 2);
+    expect(ck._client.reorderQueue).toHaveBeenCalledWith("dlna:d1", 0, 2, ["q:a#0", "q:b#0", "q:c#0"]);
+
+    // 稀疏缓存 → 补拉整队拿全量 entryKey
+    const cs = mkCard({}, {
+      getQueue: vi.fn(async () => ({ items: [
+        { songId: "a", entryKey: "q:a#0" },
+        { songId: "b", entryKey: "q:b#0" },
+        { songId: "c", entryKey: "q:c#0" },
+      ] })),
+    });
+    cs._ui.currentPeerId = "dlna:d1";
+    cs._ui.queue = { total: 3 };
+    cs._ui.qCache = new Map([[0, { songId: "a", entryKey: "q:a#0" }]]);
+    await cs._qReorder(1, 2);
+    expect(cs._client.reorderQueue).toHaveBeenCalledWith("dlna:d1", 1, 2, ["q:a#0", "q:b#0", "q:c#0"]);
     c._qReorder(-1, 1);
     c._qReorder(0, 0);
     c._qReorder(5, 1);

@@ -1999,10 +1999,19 @@ class MusicFlowRemoteCard extends LitElement {
   }
 
   // ============ Queue ============
+  // 队列条目稳定身份(entryKey 协议):优先从已加载的稀疏缓存取;旧服务端/未加载
+  // 时返回 null,调用方自动回落既有索引端点。
+  _qEntryKeyAt(index) {
+    const it = this._ui.qCache && this._ui.qCache.get(index);
+    const k = it && it.entryKey;
+    return typeof k === "string" && k ? k : null;
+  }
+
   _removeFromQueue(index) {
     const pid = this._ui.currentPeerId;
     if (!pid) return;
-    this._client.removeAt(pid, index).catch((e) => err("removeAt failed", e));
+    const entryKey = this._qEntryKeyAt(index);
+    this._client.removeAt(pid, index, entryKey).catch((e) => err("removeAt failed", e));
   }
 
   _clearQueue() {
@@ -2020,7 +2029,8 @@ class MusicFlowRemoteCard extends LitElement {
     if (!pid) return;
     const total = (this._ui.queue && this._ui.queue.total) || 0;
     if (index < 0 || index >= total) return;
-    this._client.jumpToIndex(pid, index)
+    const entryKey = this._qEntryKeyAt(index);
+    this._client.jumpToIndex(pid, index, entryKey)
       .catch((e) => {
         // 后端未升级:退化成完整队列 + 目标索引重放(REST 拉全量,不再依赖本地全量数组)
         err("jumpToIndex unavailable, fallback to playQueue", e);
@@ -2050,7 +2060,7 @@ class MusicFlowRemoteCard extends LitElement {
     this._ui.isPlaying = true;
     this.requestUpdate();
     try {
-      await this._client.enqueue(pid, [item]);
+      const addRes = await this._client.enqueue(pid, [item]);
       const q = await this._client.getQueue(pid);
       const items = (q && q.items) || [];
       // 取最后(最新追加)的该曲下标,兼容队列里本就有同曲的情况
@@ -2059,10 +2069,13 @@ class MusicFlowRemoteCard extends LitElement {
         if (items[i] && items[i].songId === item.songId) { idx = i; break; }
       }
       if (idx < 0) idx = Math.max(0, items.length - 1);
+      const addedKey = (addRes && Array.isArray(addRes.entryKeys) && addRes.entryKeys.length)
+        ? addRes.entryKeys[addRes.entryKeys.length - 1]
+        : (items[idx] && items[idx].entryKey) || null;
       // 仅一首(队列原本为空,enqueue 已起播)无需再跳
       if (items.length > 1) {
         try {
-          await this._client.jumpToIndex(pid, idx);
+          await this._client.jumpToIndex(pid, idx, addedKey);
         } catch (e2) {
           // 后端未升级(无 /queue/jump):退化成"重建队列=原队列+该曲,并跳到该曲"——保留原队列,绝不清空
           err("jumpToIndex unavailable, fallback preserves queue", e2);
@@ -2085,6 +2098,14 @@ class MusicFlowRemoteCard extends LitElement {
     if (from < 0 || from >= total || to < 0 || to >= total || from === to) return;
     // 本地先移动缓存中已加载的行,拖拽即时反馈;currentIndex 跟随被移动的曲目。
     const cache = this._ui.qCache || new Map();
+    // 优先用移动前的缓存顺序构造完整 entryKey 排列(增量 reorder 需要全量)。
+    const originalKeys = [];
+    let cacheHasAllKeys = total > 0;
+    for (let i = 0; i < total; i++) {
+      const k = cache.get(i) && cache.get(i).entryKey;
+      if (typeof k !== "string" || !k) { cacheHasAllKeys = false; break; }
+      originalKeys.push(k);
+    }
     const ordered = [];
     for (let i = 0; i < total; i++) ordered.push(cache.get(i));
     const [moved] = ordered.splice(from, 1);
@@ -2102,7 +2123,17 @@ class MusicFlowRemoteCard extends LitElement {
     }
     this.requestUpdate();
     try {
-      await this._client.reorderQueue(pid, from, to);
+      let entryKeys = cacheHasAllKeys ? originalKeys : null;
+      if (!entryKeys) {
+        // 稀疏缓存只加载了窗口块:补拉一次整队(此时服务端仍是移动前顺序)拿全量 key。
+        const q = await this._client.getQueue(pid).catch(() => null);
+        const items = (q && q.items) || [];
+        if (items.length >= total) {
+          const keys = items.slice(0, total).map((it) => it && it.entryKey);
+          if (keys.every((k) => typeof k === "string" && k)) entryKeys = keys;
+        }
+      }
+      await this._client.reorderQueue(pid, from, to, entryKeys);
     } catch (e) {
       err("reorder failed", e);
       this._qReset(); // 失败回滚:清缓存等下一次 WS/重拉
