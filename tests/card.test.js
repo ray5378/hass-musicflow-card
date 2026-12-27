@@ -72,7 +72,6 @@ function makeClient(over = {}) {
     getPlaylistsV2: vi.fn(async () => ({ items: [{ id: "vp1", name: "VPL", songCount: 40, coverArt: "vpc" }] })),
     getHomePlaylistCount: vi.fn(async () => ({ count: 6 })),
     getHomeCards: vi.fn(async () => ({ cards: [{ playlistId: "vp1", playlistName: "今日漫游", coverArt: "vpc", songCount: 50, isCombo: true }] })),
-    getRecommend: vi.fn(async () => ({ channels: [{ name: "网易音乐", source: "netease", playlists: [{ id: "r1", name: "RP", trackCount: 10, cover: "u", source: "netease" }] }], providerId: "netease" })),
     getLocalRecommend: vi.fn(async () => ({ channels: [{ name: "本地音乐", source: "local", subtag: "每日更新", tagline: "说明", playlists: [{ id: "lp1", name: "LP", songCount: 5, coverArt: "lc" }] }] })),
     refreshRecommend: vi.fn(async () => ({})),
     importRecommendPlaylist: vi.fn(async () => ({ playlistId: "pl9" })),
@@ -1638,12 +1637,11 @@ describe("媒体库浏览", () => {
     const items = [];
     c._pushHomePlaylist(items, "1", null, "c", 0, "badge");
     expect(items[0].name).toBe("未命名歌单");
-    c._appendHomeSections(items, { channels: [{ name: "网易音乐", source: "netease", playlists: [{ id: "r", name: "R" }] }], providerId: "netease" },
-      { channels: [{ name: "本地音乐", source: "local", subtag: "每日更新", tagline: "t", playlists: [{ id: "l", name: "L" }] }] });
+    c._appendHomeSections(items, { channels: [{ name: "本地音乐", source: "local", subtag: "每日更新", tagline: "t", playlists: [{ id: "l", name: "L" }] }] });
     expect(items.some((i) => i.kind === "section")).toBe(true);
-    expect(items.some((i) => i.kind === "remote")).toBe(true);
-    c._appendHomeSections(items, {}, {}); // 空
-    c._appendHomeSections(items, { channels: [{ name: "x", playlists: [] }] }, { channels: [{ playlists: [] }] });
+    expect(items.some((i) => i.kind === "playlist")).toBe(true);
+    c._appendHomeSections(items, {}); // 空
+    c._appendHomeSections(items, { channels: [{ playlists: [] }] });
   });
 
   it("_browserPush / _browserPopTo / _browserSearchInput / _browserSearch", async () => {
@@ -4285,7 +4283,7 @@ describe("关键词漫游(HA 卡片)", () => {
   it("首页关键词分区:分区名固定「关键词」,卡片 kind=keyword", () => {
     const c = mkCard();
     const items = [];
-    c._appendHomeSections(items, null, {
+    c._appendHomeSections(items, {
       channels: [{
         source: "keyword", name: "类合歌单", count: 1,
         playlists: [{ id: "pl-kw-kw1", name: "抖音", coverArt: "pl-p1", songCount: 12, kind: "keyword" }],
@@ -4298,7 +4296,7 @@ describe("关键词漫游(HA 卡片)", () => {
     });
     // 普通本地推荐分区仍保持「base·subtag」
     const items2 = [];
-    c._appendHomeSections(items2, null, {
+    c._appendHomeSections(items2, {
       channels: [{ name: "本地音乐", source: "local", subtag: "每日更新", playlists: [{ id: "lp1", name: "LP" }] }],
     });
     expect(items2[0].name).toBe("本地·每日更新");

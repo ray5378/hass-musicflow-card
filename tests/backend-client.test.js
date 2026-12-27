@@ -1115,8 +1115,6 @@ describe("Subsonic / v1 端点 URL 拼接", () => {
     await c.getHomeRecommendSection();
     expect(path(c)).toBe("/api/v1/home/recommend-section");
     expect(c.rest.mock.calls.at(-1)[1]).toBeUndefined(); // 纯 GET,无 method/body
-    await c.getRecommend();
-    expect(path(c)).toBe("/api/v1/recommend");
     await c.getLocalRecommend();
     expect(path(c)).toBe("/api/v1/local-recommend");
     await c.refreshRecommend();

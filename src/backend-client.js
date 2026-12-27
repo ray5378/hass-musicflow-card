@@ -790,9 +790,6 @@ export class BackendClient {
   async getHomeRecommendSection() {
     return this.rest("/api/v1/home/recommend-section");
   }
-  async getRecommend() {
-    return this.rest("/api/v1/recommend");
-  }
   /** 首页「本地随机(按平台)」:后端 /v1/local-recommend,本地库按平台随机挑已入库歌单。 */
   async getLocalRecommend() {
     return this.rest("/api/v1/local-recommend");

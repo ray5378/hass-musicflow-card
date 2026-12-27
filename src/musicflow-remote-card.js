@@ -58,7 +58,7 @@ const MINI_PAUSE_REVERT_MS = 20000;
 // 长按也不漏(见 _onCardPointer / _onWrapClickCapture)。
 const MINI_CLICK_GUARD_MS = 300;
 // 卡片版本(发版时与 package.json 同步;控制台可见,用于核对实际加载的版本,排查 HACS/浏览器缓存)
-const CARD_VERSION = "2.8.30";
+const CARD_VERSION = "2.8.31";
 
 // 流转页拖拽/边缘自动滚动参数(与客户端 PlayerTransferPage 同一套手感):
 // - TP_DRAG_THRESHOLD: 指针位移超过它才算「拖拽」,否则按单击(切遥控目标)处理。
@@ -3851,13 +3851,10 @@ class MusicFlowRemoteCard extends LitElement {
     // (vSeq 变化)则整段丢弃,绝不覆盖更新的状态(复用 _vsReset 的序号令牌纪律)。
     if (level && level._homeSlowSeq !== seq) {
       level._homeSlowSeq = seq;
-      Promise.all([
-        this._client.getRecommend().catch(() => null),
-        this._client.getLocalRecommend().catch(() => null),
-      ]).then(([recRes, lcRes]) => {
+      this._client.getLocalRecommend().catch(() => null).then((lcRes) => {
         if (seq !== (level.vSeq || 0)) return;
         const full = items.slice();
-        this._appendHomeSections(full, recRes, lcRes);
+        this._appendHomeSections(full, lcRes);
         level._homeAll = full;
         level._homeAllSeq = level.vSeq || 0;
         // 复用虚拟滚动「失效 + 重载」:作废首块(缓存条目仍在,故顶部不闪),
@@ -3896,23 +3893,8 @@ class MusicFlowRemoteCard extends LitElement {
     });
   }
 
-  // 阶段二分区:各平台精选(recommend 插件 channels)+ 本地随机(/v1/local-recommend channels)。
-  // 追加到 items 尾部,顺序与字段与旧版一致(精选在前、本地随机在后)。
-  _appendHomeSections(items, recRes, lcRes) {
-    // 各平台精选分区:channels → 分区头 + 远程歌单行(直接整播=先导入再播,与 Web playRemotePl 同流程)。
-    const channels = recRes?.channels || [];
-    const providerId = recRes?.providerId || "";
-    for (const ch of channels) {
-      const chPls = ch.playlists || [];
-      if (!chPls.length) continue;
-      items.push({ kind: "section", name: `${(ch.name || ch.source || "").replace(/音乐$/, "")}${this._t("browser.featured")}`, count: chPls.length });
-      chPls.forEach((pl) => items.push({
-        kind: "remote", id: String(pl.id), name: pl.name || this._t("common.unnamedPlaylist"),
-        coverUrl: pl.cover || "", source: pl.source || ch.source || "",
-        trackCount: pl.trackCount || "", creator: pl.creator || "", link: pl.link || "",
-        providerId,
-      }));
-    }
+  // 阶段二分区:本地随机(/v1/local-recommend channels),追加到 items 尾部。
+  _appendHomeSections(items, lcRes) {
     // 本地随机(按平台):后端 /v1/local-recommend 提供,本地库已入库歌单按平台分组随机,
     // 每次刷新不同。与 Web 前端「本地随机」一致:kind=playlist 直接打开本地歌单,无需导入。
     const lcChannels = lcRes?.channels || [];
