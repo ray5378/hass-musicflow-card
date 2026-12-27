@@ -3851,7 +3851,9 @@ class MusicFlowRemoteCard extends LitElement {
     // (vSeq 变化)则整段丢弃,绝不覆盖更新的状态(复用 _vsReset 的序号令牌纪律)。
     if (level && level._homeSlowSeq !== seq) {
       level._homeSlowSeq = seq;
-      this._client.getLocalRecommend().catch(() => null).then((lcRes) => {
+      Promise.all([
+        this._client.getLocalRecommend().catch(() => null),
+      ]).then(([lcRes]) => {
         if (seq !== (level.vSeq || 0)) return;
         const full = items.slice();
         this._appendHomeSections(full, lcRes);
