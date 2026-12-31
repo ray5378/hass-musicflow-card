@@ -465,7 +465,6 @@ class MusicFlowRemoteCard extends LitElement {
       url: cfg.url || null,
       username: cfg.username || null,
       password: cfg.password || null,
-      apiKey: cfg.api_key || null, // 旧 YAML 兜底静态 token
       // 默认 auto:先探测直连,可达则直连(最低延迟);不可达且集成支持代理时自动切
       // HA 中转。direct / proxy 仍可在 YAML 显式指定,强制只走某一种。
       transport: cfg.transport || "auto", // auto | direct | proxy

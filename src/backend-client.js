@@ -58,8 +58,7 @@ export class BackendClient {
   constructor(opts = {}) {
     this.hass = opts.hass || null;
     this.url = opts.url || null;
-    this.apiKey = opts.apiKey || null;        // 旧 YAML 兜底静态 token(直接用,不登录)
-    this.username = opts.username || null;
+    this.username = opts.username || null; // 长期 API Key 已移除:只支持用户名+密码换 JWT
     this.password = opts.password || null;
     this.token = null;                          // 用户名+密码登录换取的 JWT(24h 过期)
     this._tokenExpiry = 0;                     // JWT 过期时间戳(ms)
@@ -98,8 +97,6 @@ export class BackendClient {
   async init() {
     // 显式给定地址 + 用户名 + 密码(卡片 YAML 直配):直连模式由 _ensureToken 自行登录。
     if (this.url && this.username && this.password) return;
-    // 显式给定地址 + 兜底 api_key(旧 YAML):直接当静态 token 用,不登录。
-    if (this.url && this.apiKey) return;
     if (!this.hass) throw new Error("MusicFlow 卡片: 缺少后端地址,且未提供 hass 以自动获取");
     if (this._pendingInit) return this._pendingInit;
     this._pendingInit = (async () => {
@@ -111,7 +108,6 @@ export class BackendClient {
       this.url = b.url;
       this.username = b.username || null;
       this.password = b.password || null;
-      this.apiKey = b.api_key || null; // 兼容旧集成下发的 api_key(若有)
       this.proxySupported = !!b.proxySupported;
       log("backend_config ok", this.url, "proxySupported:", this.proxySupported);
     })();
@@ -147,8 +143,6 @@ export class BackendClient {
   }
 
   async _ensureToken(opts = {}) {
-    // 旧 YAML 兜底静态 token:直接用,不登录。
-    if (this.apiKey) return this.apiKey;
     // 代理模式且非探测:浏览器连不上后端,卡片不登录(由 HA 集成代理鉴权)。
     // forProbe:探测直连可达性时即便当前处于 proxy 也允许登录,用于 proxy→direct 回切。
     if (this.mode === "proxy" && !opts.forProbe) return null;
@@ -169,12 +163,12 @@ export class BackendClient {
   _wsUrl() {
     const u = new URL(this.url);
     const proto = u.protocol === "https:" ? "wss:" : "ws:";
-    const token = this.token || this.apiKey || "";
+    const token = this.token || "";
     return `${proto}//${u.host}/ws?token=${encodeURIComponent(token)}`;
   }
   _withToken(path, qs) {
     const base = this._restBase();
-    const token = this.token || this.apiKey;
+    const token = this.token;
     const parts = [];
     if (token) parts.push(`token=${encodeURIComponent(token)}`);
     if (qs) parts.push(qs);
@@ -187,10 +181,10 @@ export class BackendClient {
   // 直连可达性探测:局域网内直连延迟最低,探测成功就保持直连;
   // 外网/跨网段(混合内容、PNA、私有 IP 不可路由)会抛网络错误 -> 走 HA 代理。
   async _probeDirect() {
-    // 没有 url 必不可能直连。尚无 token / apiKey 时,若同时提供了用户名 + 密码,
+    // 没有 url 必不可能直连。尚无 token 时,若同时提供了用户名 + 密码,
     // 仍允许先登录拿 JWT 再探测直连可达性(直连场景下卡片自行登录持有 JWT)。
     if (!this.url) return false;
-    if (!(this.token || this.apiKey) && !(this.username && this.password)) return false;
+    if (!this.token && !(this.username && this.password)) return false;
     try {
       await this._ensureToken({ forProbe: true });
       const ctrl = new AbortController();
@@ -893,15 +887,8 @@ export class BackendClient {
     if (!coverId) return null;
     const path = `/getCoverArt?id=${encodeURIComponent(coverId)}&size=${COVER_SIZE}`;
     if (this.mode === "proxy") {
-      // 经 HA 同源代理:路径走 /api/musicflow/rest。代理鉴权由集成补的 Bearer 完成,
-      // 仅在旧 YAML 给了 api_key 兜底时再把 token 一并带在 query 里。path 本身已含
-      // '?',必须按 separator 用 '&' 追加,否则出现两个 '?' 会让 token 失效。
-      let url = `/api/musicflow/rest${path}`;
-      if (this.apiKey) {
-        const sep = url.includes("?") ? "&" : "?";
-        url += `${sep}token=${encodeURIComponent(this.apiKey)}`;
-      }
-      return url;
+      // 经 HA 同源代理:路径走 /api/musicflow/rest。代理鉴权由集成补的 Bearer(JWT)完成。
+      return `/api/musicflow/rest${path}`;
     }
     return this._withToken(path);
   }
@@ -923,10 +910,6 @@ export class BackendClient {
     let url;
     if (this.mode === "proxy") {
       url = `/api/musicflow/rest${path}`;
-      if (this.apiKey) {
-        const sep = url.includes("?") ? "&" : "?";
-        url += `${sep}token=${encodeURIComponent(this.apiKey)}`;
-      }
     } else {
       url = this._withToken(path);
     }

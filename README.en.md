@@ -96,13 +96,14 @@ Add a manual card with type `custom:hass-musicflow-card`:
 type: custom:hass-musicflow-card
 ```
 
-The card fetches the backend URL and API key automatically from the MusicFlow
-integration. If you prefer to hard-code them, provide them explicitly:
+The card fetches the backend URL, username and password automatically from the
+MusicFlow integration. If you prefer to hard-code them, provide them explicitly:
 
 ```yaml
 type: custom:hass-musicflow-card
 url: http://musicflow.local:46400
-api_key: YOUR_LONG_LIVED_API_KEY
+username: YOUR_USERNAME
+password: YOUR_PASSWORD
 ```
 
 ### Pin to a specific player

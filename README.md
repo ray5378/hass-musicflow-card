@@ -85,12 +85,13 @@
 type: custom:hass-musicflow-card
 ```
 
-卡片会自动从 MusicFlow 集成获取后端地址与 API Key。也可以显式指定：
+卡片会自动从 MusicFlow 集成获取后端地址、用户名与密码。也可以显式指定：
 
 ```yaml
 type: custom:hass-musicflow-card
 url: http://musicflow.local:46400
-api_key: YOUR_LONG_LIVED_API_KEY
+username: YOUR_USERNAME
+password: YOUR_PASSWORD
 ```
 
 ### 固定到指定播放器

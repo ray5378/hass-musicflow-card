@@ -39,6 +39,15 @@ const flush = () => new Promise((r) => setTimeout(r, 0));
 // 只让微任务跑完(可在假定时器下安全使用)
 const micro = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
 
+// 长期 API Key 已移除:需要「已持有有效 JWT」的客户端时用这个辅助函数,
+// 等价于已完成一次用户名+密码登录。
+function tokenClient(opts = {}) {
+  const c = new BackendClient(opts);
+  c.token = "K";
+  c._tokenExpiry = Date.now() + 24 * 60 * 60 * 1000;
+  return c;
+}
+
 let origFetch;
 beforeEach(() => {
   origFetch = globalThis.fetch;
@@ -59,7 +68,6 @@ describe("导出面与构造默认值", () => {
     const c = new BackendClient();
     expect(c.hass).toBe(null);
     expect(c.url).toBe(null);
-    expect(c.apiKey).toBe(null);
     expect(c.username).toBe(null);
     expect(c.password).toBe(null);
     expect(c.token).toBe(null);
@@ -74,9 +82,10 @@ describe("导出面与构造默认值", () => {
   });
 
   it("构造时应用 opts", () => {
-    const c = new BackendClient({ url: "http://h", apiKey: "K", transport: "proxy" });
+    const c = new BackendClient({ url: "http://h", username: "u", password: "p", transport: "proxy" });
     expect(c.url).toBe("http://h");
-    expect(c.apiKey).toBe("K");
+    expect(c.username).toBe("u");
+    expect(c.password).toBe("p");
     expect(c.transport).toBe("proxy");
   });
 });
@@ -118,11 +127,11 @@ describe("init()", () => {
     expect(callWS).not.toHaveBeenCalled();
   });
 
-  it("url + apiKey:直接返回", async () => {
-    const callWS = vi.fn();
+  it("旧的 api_key 选项不再生效:无用户名/密码仍走集成配置", async () => {
+    const callWS = vi.fn(async () => ({ backends: [] }));
     const c = new BackendClient({ hass: { callWS }, url: "http://h", apiKey: "K" });
-    await expect(c.init()).resolves.toBeUndefined();
-    expect(callWS).not.toHaveBeenCalled();
+    await expect(c.init()).rejects.toThrow(/未配置后端连接/);
+    expect(callWS).toHaveBeenCalled();
   });
 
   it("缺少地址且无 hass:抛错", async () => {
@@ -132,14 +141,13 @@ describe("init()", () => {
 
   it("callWS 拉取 backend_config 成功", async () => {
     const callWS = vi.fn(async () => ({
-      backends: [{ url: "http://b", username: "u2", password: "p2", api_key: "ak", proxySupported: true }],
+      backends: [{ url: "http://b", username: "u2", password: "p2", proxySupported: true }],
     }));
     const c = new BackendClient({ hass: { callWS } });
     await c.init();
     expect(c.url).toBe("http://b");
     expect(c.username).toBe("u2");
     expect(c.password).toBe("p2");
-    expect(c.apiKey).toBe("ak");
     expect(c.proxySupported).toBe(true);
   });
 
@@ -187,8 +195,8 @@ describe("login() / _ensureToken()", () => {
     await expect(c.login()).rejects.toThrow("net");
   });
 
-  it("apiKey 直返", async () => {
-    const c = new BackendClient({ apiKey: "K" });
+  it("已登录的 JWT 直接返回(不重复登录)", async () => {
+    const c = tokenClient();
     await expect(c._ensureToken()).resolves.toBe("K");
   });
 
@@ -242,9 +250,9 @@ describe("_restBase / _wsUrl / _withToken", () => {
     expect(c._wsUrl()).toBe("wss://h/ws?token=a%20b%2Fc");
   });
 
-  it("_wsUrl 无 token 时用 apiKey", () => {
-    const c = new BackendClient({ url: "http://h", apiKey: "K" });
-    expect(c._wsUrl()).toBe("ws://h/ws?token=K");
+  it("无 token 时 token 参数为空串(不再支持 api_key 兜底)", () => {
+    const c = new BackendClient({ url: "http://h" });
+    expect(c._wsUrl()).toBe("ws://h/ws?token=");
   });
 
   it("_withToken:无 token 无 qs", () => {
@@ -278,17 +286,17 @@ describe("_probeDirect / _resolveMode", () => {
 
   it("探测成功返回 true", async () => {
     globalThis.fetch = vi.fn(async () => ({ ok: true, status: 200 }));
-    const c = new BackendClient({ url: "http://h", apiKey: "K" });
+    const c = tokenClient({ url: "http://h" });
     await expect(c._probeDirect()).resolves.toBe(true);
   });
 
   it("探测抛错返回 false", async () => {
     globalThis.fetch = vi.fn(async () => { throw new Error("x"); });
-    const c = new BackendClient({ url: "http://h", apiKey: "K" });
+    const c = tokenClient({ url: "http://h" });
     await expect(c._probeDirect()).resolves.toBe(false);
   });
 
-  it("有 url + 用户名/密码(无 apiKey)→ 先登录拿 JWT 再探测直连", async () => {
+  it("有 url + 用户名/密码 → 先登录拿 JWT 再探测直连", async () => {
     const fetchMock = vi.fn(async (url) => {
       if (String(url).includes("/auth/login")) return jsonRes({ token: "JWT" });
       return { ok: true, status: 200 };
@@ -332,28 +340,28 @@ describe("_probeDirect / _resolveMode", () => {
   });
 
   it("auto + proxySupported + 直连失败 → proxy", async () => {
-    const c = new BackendClient({ transport: "auto", url: "http://h", apiKey: "K" });
+    const c = tokenClient({ transport: "auto", url: "http://h" });
     c.proxySupported = true;
     vi.spyOn(c, "_probeDirect").mockResolvedValue(false);
     await expect(c._resolveMode()).resolves.toBe("proxy");
   });
 
   it("auto + proxySupported + 直连成功 → direct", async () => {
-    const c = new BackendClient({ transport: "auto", url: "http://h", apiKey: "K" });
+    const c = tokenClient({ transport: "auto", url: "http://h" });
     c.proxySupported = true;
     vi.spyOn(c, "_probeDirect").mockResolvedValue(true);
     await expect(c._resolveMode()).resolves.toBe("direct");
   });
 
   it("auto + 不支持代理 → direct", async () => {
-    const c = new BackendClient({ transport: "auto", url: "http://h", apiKey: "K" });
+    const c = tokenClient({ transport: "auto", url: "http://h" });
     await expect(c._resolveMode()).resolves.toBe("direct");
   });
 });
 
 describe("rest() 直连分支", () => {
   function directClient(extra = {}) {
-    const c = new BackendClient({ url: "http://h", apiKey: "K" });
+    const c = tokenClient({ url: "http://h" });
     c.mode = "direct";
     Object.assign(c, extra);
     return c;
@@ -510,7 +518,7 @@ describe("connect() / _connectWS / 重连", () => {
   });
 
   it("首次连接:探测后分流并复位 _connecting", async () => {
-    const c = new BackendClient({ url: "http://h", apiKey: "K" });
+    const c = tokenClient({ url: "http://h" });
     c._connectWS = vi.fn();
     vi.spyOn(c, "_resolveMode").mockResolvedValue("direct");
     c.connect();
@@ -534,7 +542,7 @@ describe("connect() / _connectWS / 重连", () => {
 
   it("_connectWS:open/keepalive/message/close 全链路", async () => {
     vi.useFakeTimers();
-    const c = new BackendClient({ url: "http://h", apiKey: "K", transport: "direct" });
+    const c = tokenClient({ url: "http://h", transport: "direct" });
     c.mode = "direct";
     const events = [];
     c.on("open", () => events.push("open"));
@@ -563,7 +571,7 @@ describe("connect() / _connectWS / 重连", () => {
 
   it("_connectWS:重复 connect 在 OPEN/CONNECTING 时不新建", async () => {
     vi.useFakeTimers();
-    const c = new BackendClient({ url: "http://h", apiKey: "K", transport: "direct" });
+    const c = tokenClient({ url: "http://h", transport: "direct" });
     c.mode = "direct";
     c.connect();
     await micro();
@@ -589,7 +597,7 @@ describe("connect() / _connectWS / 重连", () => {
   it("_connectWS:new WebSocket 抛错 → _maybeProxyFallback", async () => {
     vi.useFakeTimers();
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const c = new BackendClient({ url: "http://h", apiKey: "K", transport: "proxy" });
+    const c = tokenClient({ url: "http://h", transport: "proxy" });
     c.mode = "proxy";
     vi.spyOn(c, "_maybeProxyFallback").mockReturnValue(true);
     const saved = globalThis.WebSocket;
@@ -606,7 +614,7 @@ describe("connect() / _connectWS / 重连", () => {
   it("握手看门狗:超时未 open → 主动 close 触发重连", async () => {
     vi.useFakeTimers();
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const c = new BackendClient({ url: "http://h", apiKey: "K", transport: "direct" });
+    const c = tokenClient({ url: "http://h", transport: "direct" });
     c.mode = "direct";
     c._scheduleReconnect = () => {};
     c.connect();
@@ -621,7 +629,7 @@ describe("connect() / _connectWS / 重连", () => {
   it("ws.onerror → close", async () => {
     vi.useFakeTimers();
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const c = new BackendClient({ url: "http://h", apiKey: "K", transport: "direct" });
+    const c = tokenClient({ url: "http://h", transport: "direct" });
     c.mode = "direct";
     c._scheduleReconnect = () => {};
     c.connect();
@@ -677,7 +685,7 @@ describe("connect() / _connectWS / 重连", () => {
 
   it("disconnect() 清理定时器与 ws", async () => {
     vi.useFakeTimers();
-    const c = new BackendClient({ url: "http://h", apiKey: "K", transport: "direct" });
+    const c = tokenClient({ url: "http://h", transport: "direct" });
     c.mode = "direct";
     c.connect();
     await Promise.resolve(); await Promise.resolve();
@@ -763,7 +771,7 @@ describe("proxy 传输", () => {
 
   it("_startProxyRecheck:连续 2 次探测成功后切回 direct", async () => {
     vi.useFakeTimers();
-    const c = new BackendClient({ url: "http://h", apiKey: "K" });
+    const c = tokenClient({ url: "http://h" });
     c.mode = "proxy";
     c.proxySupported = true;
     vi.spyOn(c, "_probeDirect").mockResolvedValue(true);
@@ -778,7 +786,7 @@ describe("proxy 传输", () => {
 
   it("_startProxyRecheck:探测失败清零 streak", async () => {
     vi.useFakeTimers();
-    const c = new BackendClient({ url: "http://h", apiKey: "K" });
+    const c = tokenClient({ url: "http://h" });
     c.mode = "proxy";
     c._proxyOkStreak = 1;
     vi.spyOn(c, "_probeDirect").mockResolvedValue(false);
@@ -1180,13 +1188,7 @@ describe("coverUrl / requestCover", () => {
     expect(c.coverUrl(null)).toBe(null);
   });
 
-  it("proxy + apiKey:追加 token 用 &", () => {
-    const c = new BackendClient({ apiKey: "K" });
-    c.mode = "proxy";
-    expect(c.coverUrl("id 1")).toBe("/api/musicflow/rest/getCoverArt?id=id%201&size=160&token=K");
-  });
-
-  it("proxy 无 apiKey:不带 token", () => {
+  it("proxy:不带 token(由 HA 集成代理鉴权)", () => {
     const c = new BackendClient();
     c.mode = "proxy";
     expect(c.coverUrl("id")).toBe("/api/musicflow/rest/getCoverArt?id=id&size=160");
@@ -1205,7 +1207,7 @@ describe("coverUrl / requestCover", () => {
 
   it("requestCover direct:成功转 objectURL 并缓存", async () => {
     globalThis.fetch = vi.fn(async () => jsonRes({}, "image/png"));
-    const c = new BackendClient({ url: "http://h", apiKey: "K" });
+    const c = tokenClient({ url: "http://h" });
     c.mode = "direct";
     const url = await c.requestCover("c1");
     expect(typeof url).toBe("string");
@@ -1213,19 +1215,19 @@ describe("coverUrl / requestCover", () => {
     expect(again).toBe(url); // 命中缓存
   });
 
-  it("requestCover proxy + apiKey:走 fetchWithAuth", async () => {
+  it("requestCover proxy:走 fetchWithAuth(URL 不带 token)", async () => {
     const fwa = vi.fn(async () => jsonRes({}, "image/png"));
-    const c = new BackendClient({ hass: { fetchWithAuth: fwa }, apiKey: "K" });
+    const c = new BackendClient({ hass: { fetchWithAuth: fwa } });
     c.mode = "proxy";
     const url = await c.requestCover("c2");
     expect(typeof url).toBe("string");
-    expect(fwa.mock.calls[0][0]).toContain("token=K");
+    expect(fwa.mock.calls[0][0]).toBe("/api/musicflow/rest/getCoverArt?id=c2&size=160");
   });
 
   it("requestCover:失败删除缓存并返回 null", async () => {
     const fetchMock = vi.fn(async () => badRes(404));
     globalThis.fetch = fetchMock;
-    const c = new BackendClient({ url: "http://h", apiKey: "K" });
+    const c = tokenClient({ url: "http://h" });
     c.mode = "direct";
     await expect(c.requestCover("c3")).resolves.toBe(null);
     await c.requestCover("c3");
@@ -1234,7 +1236,7 @@ describe("coverUrl / requestCover", () => {
 
   it("requestCover:fetch 抛错也返回 null", async () => {
     globalThis.fetch = vi.fn(async () => { throw new Error("net"); });
-    const c = new BackendClient({ url: "http://h", apiKey: "K" });
+    const c = tokenClient({ url: "http://h" });
     c.mode = "direct";
     await expect(c.requestCover("c4")).resolves.toBe(null);
   });
@@ -1243,7 +1245,7 @@ describe("coverUrl / requestCover", () => {
     let resolveFetch;
     const fetchMock = vi.fn(() => new Promise((r) => { resolveFetch = () => r(jsonRes({}, "image/png")); }));
     globalThis.fetch = fetchMock;
-    const c = new BackendClient({ url: "http://h", apiKey: "K" });
+    const c = tokenClient({ url: "http://h" });
     c.mode = "direct";
     const p1 = c.requestCover("c5");
     const p2 = c.requestCover("c5");
